@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cfloat>
+#include <cinttypes>
 #include <cstdint>
 #include <cstring>
 #include <cmath>
@@ -1555,6 +1556,152 @@ void llama_model_base::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+// token ids as text (whitespace or comma separated, '#' starts a comment) or as raw int32 little endian
+static bool llama_read_draft_vocab(const char * path, std::vector<int32_t> & ids) {
+    FILE * f = fopen(path, "rb");
+    if (!f) {
+        return false;
+    }
+    std::string data;
+    char buf[65536];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) {
+        data.append(buf, n);
+    }
+    fclose(f);
+
+    const bool text = std::all_of(data.begin(), data.end(), [](unsigned char c) {
+        return c == '\n' || c == '\r' || c == '\t' || (c >= 0x20 && c < 0x7f);
+    });
+    if (!text) {
+        if (data.size() % sizeof(int32_t) != 0) {
+            return false;
+        }
+        ids.resize(data.size() / sizeof(int32_t));
+        memcpy(ids.data(), data.data(), data.size());
+        return true;
+    }
+    std::istringstream in(data);
+    std::string line;
+    while (std::getline(in, line)) {
+        line = line.substr(0, line.find('#'));
+        std::replace(line.begin(), line.end(), ',', ' ');
+        std::istringstream ls(line);
+        long long v;
+        while (ls >> v) {
+            if (v < 0 || v > INT32_MAX) {
+                return false;
+            }
+            ids.push_back((int32_t) v);
+        }
+        if (!ls.eof()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// LLAMA_MTP_DRAFT_VOCAB=<file>: copy the output rows of the listed tokens into a smaller head for MTP drafts
+static void llama_model_build_draft_vocab(llama_model & model,
+        std::vector<std::pair<ggml_context_ptr, std::vector<ggml_backend_buffer_ptr>>> & ctxs_bufs) {
+    const char * path = getenv("LLAMA_MTP_DRAFT_VOCAB");
+    ggml_tensor * out = model.output;
+    if (!path || !path[0] || model.arch != LLM_ARCH_QWEN4EXP || !out || !out->buffer) {
+        return;
+    }
+
+    std::vector<int32_t> ids;
+    if (!llama_read_draft_vocab(path, ids)) {
+        throw std::runtime_error(format("cannot read the draft vocab list %s", path));
+    }
+    const int64_t n_rows = out->ne[1];
+    for (llama_token id = 0; id < (llama_token) model.vocab.n_tokens(); ++id) {
+        if (model.vocab.is_eog(id)) {
+            ids.push_back(id);
+        }
+    }
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    if (!ids.empty() && (ids.front() < 0 || ids.back() >= n_rows)) {
+        throw std::runtime_error(format("draft vocab %s has ids outside [0, %" PRId64 ")", path, n_rows));
+    }
+    if (ids.empty() || (int64_t) ids.size() >= n_rows || !ggml_is_contiguous(out) || out->ne[2] != 1 || out->ne[3] != 1) {
+        LLAMA_LOG_WARN("%s: draft vocab %s not used (%zu ids, head rows %" PRId64 ")\n", __func__, path, ids.size(), n_rows);
+        return;
+    }
+
+    // the reduced head goes to the device of the output, in its default buffer type
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(out->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (!dev) {
+        dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    }
+    ggml_backend_buffer_type_t buft_dv = dev ? ggml_backend_dev_buffer_type(dev) : nullptr;
+    if (!buft_dv || (buft != buft_dv && !ggml_backend_buffer_is_host(out->buffer))) {
+        LLAMA_LOG_WARN("%s: draft vocab not used, output is in buffer type %s\n", __func__, ggml_backend_buft_name(buft));
+        return;
+    }
+
+    const int64_t n_dv = (int64_t) ids.size();
+    ggml_init_params ip = {
+        /*.mem_size   =*/ 2*ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    ggml_tensor * w = ggml_new_tensor_2d(ctx.get(), out->type, out->ne[0], n_dv);
+    ggml_set_name(w, "output_dv.weight");
+    ggml_tensor * t_ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n_dv);
+    ggml_set_name(t_ids, "output_dv_ids");
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft_dv) };
+    if (!buf) {
+        throw std::runtime_error(format("unable to allocate the draft vocab head in %s", ggml_backend_buft_name(buft_dv)));
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // quantized blocks never cross rows, so rows copy one by one
+    const size_t row = out->nb[1];
+    const int64_t chunk_rows = 8192;
+    std::vector<uint8_t> rows((size_t) n_dv * row);
+    std::vector<uint8_t> chunk;
+    size_t k = 0;
+    for (int64_t r0 = 0; r0 < n_rows && k < ids.size(); r0 += chunk_rows) {
+        const int64_t r1 = std::min(n_rows, r0 + chunk_rows);
+        if (ids[k] >= r1) {
+            continue;
+        }
+        chunk.resize((size_t) (r1 - r0) * row);
+        ggml_backend_tensor_get(out, chunk.data(), (size_t) r0 * row, chunk.size());
+        for (; k < ids.size() && ids[k] < r1; ++k) {
+            memcpy(rows.data() + k * row, chunk.data() + (size_t) (ids[k] - r0) * row, row);
+        }
+    }
+    GGML_ASSERT(k == ids.size());
+    ggml_backend_tensor_set(w, rows.data(), 0, rows.size());
+    ggml_backend_tensor_set(t_ids, ids.data(), 0, ids.size() * sizeof(int32_t));
+
+    auto & pp = model.prec_policy;
+    if (const auto it = pp.prec_acc.find(out); it != pp.prec_acc.end()) {
+        const ggml_prec v = it->second;
+        pp.prec_acc[w] = v;
+    }
+    if (const auto it = pp.prec_src1.find(out); it != pp.prec_src1.end()) {
+        const ggml_prec v = it->second;
+        pp.prec_src1[w] = v;
+    }
+
+    LLAMA_LOG_INFO("%s: draft vocab: %" PRId64 " of %" PRId64 " tokens, head %.2f MiB in %s\n", __func__,
+            n_dv, n_rows, ggml_nbytes(w) / 1024.0 / 1024.0, ggml_backend_buft_name(buft_dv));
+
+    model.output_dv       = w;
+    model.output_dv_ids   = t_ids;
+    model.draft_vocab_ids = std::move(ids);
+
+    std::vector<ggml_backend_buffer_ptr> bufs;
+    bufs.emplace_back(std::move(buf));
+    ctxs_bufs.emplace_back(std::move(ctx), std::move(bufs));
+}
+
 bool llama_model_base::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const bool use_mlock      = params.load_mode == LLAMA_LOAD_MODE_MLOCK || params.load_mode == LLAMA_LOAD_MODE_MMAP_MLOCK;
@@ -2014,6 +2161,8 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             pimpl->mappings.emplace_back(std::move(mapping));
         }
     }
+
+    llama_model_build_draft_vocab(*this, pimpl->ctxs_bufs);
 
     return true;
 }
@@ -3041,6 +3190,11 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+const int32_t * llama_model_draft_vocab(const llama_model * model, int32_t * n) {
+    *n = model->output_dv ? (int32_t) model->draft_vocab_ids.size() : 0;
+    return model->output_dv ? model->draft_vocab_ids.data() : nullptr;
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {

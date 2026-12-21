@@ -179,6 +179,111 @@ static __global__ void occamy_hcup_pre_kernel(
     }
 }
 
+// v2 (GGML_CUDA_OCCAMY_HC_UP_V2=1): K = 256, hc = 4, nt <= 2. Each warp owns JPW outputs j and issues all JPW*hc row
+// chunks (one Q8_0 chunk of 8 values per lane and row) before any FMA; lo is staged once per block.
+template <int nt, int JPW>
+static __global__ void __launch_bounds__(256) occamy_hcup_pre_kernel_v2(
+        const char * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ x,
+        float * __restrict__ dst, const int n_embd, const size_t w_nb1, const int64_t slo1,
+        const int64_t sx0, const int64_t sx1, const int64_t sx2, const int64_t sd0, const int64_t sd1, const float scale) {
+    constexpr int K = 256, HC = 4, NW = 8;
+    __shared__ float s_lo[nt * K];
+    for (int i = threadIdx.x; i < nt * K; i += blockDim.x) { s_lo[i] = lo[(i / K) * slo1 + i % K]; }
+    __syncthreads();
+    const int lane = threadIdx.x % WARP_SIZE, warp = threadIdx.x / WARP_SIZE;
+    const int j0 = (blockIdx.x * NW + warp) * JPW;
+    if (j0 >= n_embd) { return; }
+    const int k0 = lane * 8;
+    uint16_t qq[JPW][HC][4]; float dd[JPW][HC];
+#pragma unroll
+    for (int jj = 0; jj < JPW; ++jj) {
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const int j = min(j0 + jj, n_embd - 1);
+            const char * bp = w + (size_t) (c * n_embd + j) * w_nb1 + (size_t) (k0 / QK8_0) * sizeof(block_q8_0);
+            dd[jj][c] = __half2float(__ushort_as_half(__ldg((const unsigned short *) bp)));
+            const uint16_t * qp = (const uint16_t *) (bp + sizeof(half) + k0 % QK8_0);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) { qq[jj][c][e] = __ldg(qp + e); }
+        }
+    }
+#pragma unroll
+    for (int jj = 0; jj < JPW; ++jj) {
+        const int j = j0 + jj;
+        float sum[nt];
+#pragma unroll
+        for (int t = 0; t < nt; ++t) { sum[t] = 0.0f; }
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+#pragma unroll
+            for (int t = 0; t < nt; ++t) {
+                float part = 0.0f;
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    part = fmaf((float) (int8_t) (qq[jj][c][e] & 0xff), s_lo[t * K + k0 + 2*e + 0], part);
+                    part = fmaf((float) (int8_t) (qq[jj][c][e] >> 8),   s_lo[t * K + k0 + 2*e + 1], part);
+                }
+                const float a  = warp_reduce_sum(dd[jj][c] * part);
+                const float sg = 1.0f / (1.0f + expf(-a));
+                if (j < n_embd) { sum[t] += x[j * sx0 + c * sx1 + t * sx2] * sg; }
+            }
+        }
+        if (lane == 0 && j < n_embd) {
+#pragma unroll
+            for (int t = 0; t < nt; ++t) { dst[j * sd0 + t * sd1] = sum[t] * scale; }
+        }
+    }
+}
+
+// v3 (GGML_CUDA_OCCAMY_HC_UP_V3=1): like the nt == 1 kernel (one warp per output, 8 inputs per lane, same
+// per-token arithmetic), but hc = 4 at compile time so all four row chunks are loaded before any FMA, and up to two
+// tokens share the weight loads.
+template <int nt>
+static __global__ void __launch_bounds__(256) occamy_hcup_pre_kernel_v3(
+        const char * __restrict__ w, const float * __restrict__ lo, const float * __restrict__ x,
+        float * __restrict__ dst, const int n_embd, const size_t w_nb1, const int64_t slo1,
+        const int64_t sx0, const int64_t sx1, const int64_t sx2, const int64_t sd0, const int64_t sd1, const float scale) {
+    constexpr int K = 256, HC = 4;
+    __shared__ float s_lo[nt][K];
+    for (int i = threadIdx.x; i < nt * K; i += blockDim.x) { s_lo[i / K][i % K] = lo[(i / K) * slo1 + i % K]; }
+    __syncthreads();
+    const int lane = threadIdx.x % WARP_SIZE;
+    const int j = blockIdx.x * (blockDim.x / WARP_SIZE) + threadIdx.x / WARP_SIZE;
+    if (j >= n_embd) { return; }
+    const int k0 = lane * 8;
+    uint16_t qq[HC][4]; float dd[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const char * bp = w + (size_t) (c * n_embd + j) * w_nb1 + (size_t) (k0 / QK8_0) * sizeof(block_q8_0);
+        dd[c] = __half2float(__ushort_as_half(__ldg((const unsigned short *) bp)));
+        const uint16_t * qp = (const uint16_t *) (bp + sizeof(half) + k0 % QK8_0);
+#pragma unroll
+        for (int e = 0; e < 4; ++e) { qq[c][e] = __ldg(qp + e); }
+    }
+    float sum[nt];
+#pragma unroll
+    for (int t = 0; t < nt; ++t) { sum[t] = 0.0f; }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) {
+            float part = 0.0f;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                part = fmaf((float) (int8_t) (qq[c][e] & 0xff), s_lo[t][k0 + 2*e + 0], part);
+                part = fmaf((float) (int8_t) (qq[c][e] >> 8),   s_lo[t][k0 + 2*e + 1], part);
+            }
+            const float a  = warp_reduce_sum(dd[c] * part);
+            const float sg = 1.0f / (1.0f + expf(-a));
+            sum[t] += x[j * sx0 + c * sx1 + t * sx2] * sg;
+        }
+    }
+    if (lane == 0) {
+#pragma unroll
+        for (int t = 0; t < nt; ++t) { dst[j * sd0 + t * sd1] = sum[t] * scale; }
+    }
+}
+
 void ggml_cuda_occamy_hcup(ggml_backend_cuda_context & ctx, const ggml_tensor * mm, ggml_tensor * pre) {
     const ggml_tensor * w  = mm->src[0];
     const ggml_tensor * lo = mm->src[1];
@@ -190,6 +295,36 @@ void ggml_cuda_occamy_hcup(ggml_backend_cuda_context & ctx, const ggml_tensor * 
     const int   hc     = (int) x->ne[1];
     const float scale  = ggml_get_op_params_f32(pre, 0);
 
+    static const bool v3 = [] { const char * e = getenv("GGML_CUDA_OCCAMY_HC_UP_V3"); return e && atoi(e) != 0; }();
+    if (v3 && K == 256 && hc == 4 && nt <= 4 && (w->nb[1] % 2) == 0) {
+        const dim3 block3(256, 1, 1), grid3((n_embd + 7) / 8, 1, 1);
+        auto launch3 = [&](auto fn) {
+            fn<<<grid3, block3, 0, ctx.stream()>>>(
+                (const char *) w->data, (const float *) lo->data, (const float *) x->data, (float *) pre->data,
+                n_embd, w->nb[1], lo->nb[1] / sizeof(float),
+                x->nb[0] / sizeof(float), x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                pre->nb[0] / sizeof(float), pre->nb[1] / sizeof(float), scale);
+        };
+        switch (nt) { case 1: launch3(occamy_hcup_pre_kernel_v3<1>); break; case 2: launch3(occamy_hcup_pre_kernel_v3<2>); break;
+                      case 3: launch3(occamy_hcup_pre_kernel_v3<3>); break; default: launch3(occamy_hcup_pre_kernel_v3<4>); break; }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
+    static const bool v2 = [] { const char * e = getenv("GGML_CUDA_OCCAMY_HC_UP_V2"); return e && atoi(e) != 0; }();
+    if (v2 && K == 256 && hc == 4 && nt <= 2 && (w->nb[1] % 2) == 0) {
+        constexpr int JPW = 4;
+        const dim3 block2(256, 1, 1), grid2((n_embd + 8 * JPW - 1) / (8 * JPW), 1, 1);
+        auto launch2 = [&](auto fn) {
+            fn<<<grid2, block2, 0, ctx.stream()>>>(
+                (const char *) w->data, (const float *) lo->data, (const float *) x->data, (float *) pre->data,
+                n_embd, w->nb[1], lo->nb[1] / sizeof(float),
+                x->nb[0] / sizeof(float), x->nb[1] / sizeof(float), x->nb[2] / sizeof(float),
+                pre->nb[0] / sizeof(float), pre->nb[1] / sizeof(float), scale);
+        };
+        if (nt == 1) { launch2(occamy_hcup_pre_kernel_v2<1, JPW>); } else { launch2(occamy_hcup_pre_kernel_v2<2, JPW>); }
+        CUDA_CHECK(cudaGetLastError());
+        return;
+    }
     const int warps = 8;
     const dim3 block(warps*WARP_SIZE, 1, 1);
     const dim3 grid((n_embd + warps - 1) / warps, 1, 1);

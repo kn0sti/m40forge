@@ -7,11 +7,14 @@
 //   B: per (v head, 16-column group): conv1d(4)+silu, l2norm q/k, gate/beta, delta rule on 2 columns per warp
 //   C: per-head rmsnorm * ssm_norm * silu(z) -> ssm_out GEMV (K=4096) + residual; q/k conv state write
 #include "occamy-gdn.cuh"
+#include "occamy-profile.cuh"
+#include "sm52-xmad.cuh"
 #include "gated_delta_net.cuh"
 #include "ggml-impl.h"
 #include "ggml-backend-impl.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -45,6 +48,8 @@ struct Scratch {
     unsigned bar_count, bar_gen;
     // C11 (PCS): shared phase-C preparation, written once per head in phase B by the last contributing block
     alignas(16) float xg[DI]; alignas(16) float sg[DI / 32];   // gated/normalised phase-C input and its 32-element block sums
+    alignas(16) uint4 q8c_pk[16 * 32];   // Q8C: packed Q8_1 phase-C input (2 halves * 8 * 32 uint4s = 8192 B)
+    alignas(16) float2 q8c_ds[DI / 32];  // Q8C: (d, sum) per 32-element block (128 float2s = 1024 B)
     unsigned hcnt[NVH];          // per-head phase-B contribution counter, +NCG per launch (multiple of NCG between launches)
 };
 struct Params {
@@ -478,10 +483,121 @@ __device__ __forceinline__ void dot2v2(unsigned w0, unsigned w1, unsigned w2, un
 struct Params2 { Params p[2]; };
 constexpr int XS_HALF = H / 64 * CH;   // 2176 floats: one K=2048 activation set
 constexpr int N2R = 4;                 // max ssm_out rows per warp
-template <int G = 0>
+// GDN2 (T2 = 1, GGML_CUDA_OCCAMY_GDN_T2=1): the same launch for ONE sequence and TWO tokens (MTP1 verify, n_rs_seq = 1).
+// p[0] = token 1 (h/out row 0, scratch, snapshot plane 1 = state after token 1), p[1] = token 2 (h/out row 1, scratch2,
+// plane 0 = state after token 2); both read the p[0] source row. Phase A is unchanged (two activation sets). Phase B runs
+// one RQK+PCS item loop: per channel conv1d over [c0,c1,c2,x1] and [c1,c2,x1,x2] (as the unfused concat/ssm_conv),
+// per state tile one read, token 1 delta rule -> plane-1 store, token 2 continues from the registers -> plane-0 store.
+// Conv state rows written: plane 1 = [c1,c2,x1], plane 0 = [c2,x1,x2] (v channels in B by their owner, q/k in C).
+// PCS publish counts on scratch's hcnt only; the finishing block builds xg/sg for both tokens. Phase C is unchanged.
+// Phase A only: recompute stock's 1024 logical RMS lanes in a 256-thread
+// persistent CTA. Each logical lane accumulates two elements before the two
+// XOR-tree reductions. Both token rows' reductions share this CTA barrier.
+static __device__ __forceinline__ void q8a_prepare(const Params2 & pp, uint4 * packed, float2 * ds,
+                                                   float * partial) {
+    const int tid = threadIdx.x, lane = tid & 31;
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float * h = pp.p[k].h;
+#pragma unroll
+        for (int i = tid; i < 1024; i += NT) {
+            const float x = h[i], y = h[i + 1024];
+            const float sq = warp_sum(fmaf(y, y, x*x));
+            if (lane == 0) partial[k*32+(i >> 5)] = sq;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const float inv = rsqrtf(warp_sum(partial[k*32+lane]) / H + pp.p[k].eps_attn);
+        for (int i = tid; i < H; i += NT) {
+            const float x = (inv * pp.p[k].h[i]) * __ldg(pp.p[0].L.attn_norm + i);
+            const float amax = warp_reduce_max<32>(fabsf(x));
+            const float sum = warp_sum(x);
+            const float d = amax / 127.0f;
+            const int q = amax == 0.f ? 0 : int(roundf(x/d));
+            const int other = __shfl_down_sync(0xffffffffu, q, 2);
+            const int block = i >> 5;
+            if (lane == 0) ds[k * 64 + block] = __half22float2(make_half2(d, sum));
+            if ((lane & 2) == 0) {
+                // One uint4 per (token, paired block, packed-weight word, lane).
+                // x/y carry low-nibble values from even/odd bytes, z/w high.
+                const int j = (lane & 15) >> 2;
+                const int field = ((lane >> 4) * 2) + (lane & 1);
+                const int slot = ((k * 8 + (block & 1) * 4 + j) * 32 + (block >> 1)) * 4 + field;
+                ((unsigned *)packed)[slot] = (unsigned(q) & 65535u) | (unsigned(other) << 16);
+            }
+        }
+    }
+    __syncthreads();
+}
+
+// Shared weights stay in their native 18-byte Q4_0 layout. An unsigned pair
+// of nibbles times a signed pair of activations requires two sm_52 XMADs.
+static __device__ __forceinline__ void q8a_dot(const unsigned * w, const uint4 * packed,
+                                             const float2 * ds, const uint4 (&first)[8], int lane, float & v0, float & v1) {
+    float accum0 = 0.f, accum1 = 0.f;
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        int e0 = 0, o0 = 0, e1 = 0, o1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned v = b == 0 ? __byte_perm(w[j], w[j+1], 0x5432) : w[j+5];
+            const unsigned mask = 0x000f000fu;
+            const unsigned le = v & mask, lo = (v >> 8) & mask;
+            const unsigned he = (v >> 4) & mask, ho = (v >> 12) & mask;
+            const uint4 a = b == 0 ? first[j] : packed[(b*4+j)*32+lane], z = b == 0 ? first[4+j] : packed[(8+b*4+j)*32+lane];
+            e0 = ggml_cuda_sm52_mad2(le, a.x, e0); e1 = ggml_cuda_sm52_mad2(le, z.x, e1);
+            o0 = ggml_cuda_sm52_mad2(lo, a.y, o0); o1 = ggml_cuda_sm52_mad2(lo, z.y, o1);
+            e0 = ggml_cuda_sm52_mad2(he, a.z, e0); e1 = ggml_cuda_sm52_mad2(he, z.z, e1);
+            o0 = ggml_cuda_sm52_mad2(ho, a.w, o0); o1 = ggml_cuda_sm52_mad2(ho, z.w, o1);
+        }
+        const unsigned scale_bits = b == 0 ? w[0] : w[4] >> 16;
+        const float d4 = __half2float(__ushort_as_half((unsigned short)scale_bits));
+        const float2 s0 = ds[2*lane+b], s1 = ds[64+2*lane+b];
+        accum0 += d4 * ((e0+o0) * s0.x - 8.f*s0.y);
+        accum1 += d4 * ((e1+o1) * s1.x - 8.f*s1.y);
+    }
+    v0 = accum0;
+    v1 = accum1;
+}
+
+// Q8C: single-chunk (2 Q4_0 blocks = 9 words) XMAD dot for both tokens against smem packed Q8_1
+static __device__ __forceinline__ void q8c_dot_chunk(
+    const unsigned (&w)[9], const uint4 * packed, const float2 * ds,
+    int half, int lane, float & acc0, float & acc1) {
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        int e0 = 0, o0 = 0, e1 = 0, o1 = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned v = b == 0 ? __byte_perm(w[j], w[j + 1], 0x5432) : w[j + 5];
+            const unsigned mask = 0x000f000fu;
+            const unsigned le = v & mask, lo = (v >> 8) & mask;
+            const unsigned he = (v >> 4) & mask, ho = (v >> 12) & mask;
+            const int pk_idx = (half * 8 + b * 4 + j) * 32 + lane;
+            const uint4 a = packed[pk_idx];
+            const uint4 z = packed[512 + pk_idx];
+            e0 = ggml_cuda_sm52_mad2(le, a.x, e0); e1 = ggml_cuda_sm52_mad2(le, z.x, e1);
+            o0 = ggml_cuda_sm52_mad2(lo, a.y, o0); o1 = ggml_cuda_sm52_mad2(lo, z.y, o1);
+            e0 = ggml_cuda_sm52_mad2(he, a.z, e0); e1 = ggml_cuda_sm52_mad2(he, z.z, e1);
+            o0 = ggml_cuda_sm52_mad2(ho, a.w, o0); o1 = ggml_cuda_sm52_mad2(ho, z.w, o1);
+        }
+        const unsigned scale_bits = b == 0 ? w[0] : (w[4] >> 16);
+        const float d4 = __half2float(__ushort_as_half((unsigned short)scale_bits));
+        const float2 s0 = ds[half * 64 + 2 * lane + b];
+        const float2 s1 = ds[128 + half * 64 + 2 * lane + b];
+        acc0 += d4 * ((e0 + o0) * s0.x - 8.f * s0.y);
+        acc1 += d4 * ((e1 + o1) * s1.x - 8.f * s1.y);
+    }
+}
+
+template <int T2, int G = 0>
 __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
+    static_assert(G == 0 || T2 < 2, "the Q8A/Q8C verify variants exist only for the G=0 window (attn_norm in phase A)");
     extern __shared__ float smem[];
     __shared__ float qn[SD], kn[SD], vv[CGC], red[NW];
+    __shared__ float qn2[T2 ? SD : 1], kn2[T2 ? SD : 1], vv2[T2 ? CGC : 1], red2[T2 ? NW : 1];
     __shared__ unsigned hc[NVH], fin[NVH + 1];
     float * xs = smem;
     float2 * sums = (float2 *)(smem + DI / 64 * CH);
@@ -491,7 +607,35 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
     const Layer & L = PP.p[0].L;
     Scratch * const s0 = PP.p[0].s, * const s1 = PP.p[1].s;
 
-    {   // ---- phase A ----
+    if constexpr (T2 >= 2) {   // ---- phase A ----
+        uint4 * packed = reinterpret_cast<uint4 *>(smem);
+        float2 * scales = reinterpret_cast<float2 *>(packed + 2*8*32);
+        float * partial = reinterpret_cast<float *>(scales + 2*64);
+        static_assert(2*8*32*4 + 2*64*2 + 2*32 <= SMEM_FLOATS, "phase A scratch");
+        q8a_prepare(PP, packed, scales, partial);
+        uint4 first[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { first[j] = packed[j*32+lane]; first[4+j] = packed[(8+j)*32+lane]; }
+        uint4 c0, c1, c2;
+        int t = gw;
+        if (t < NROWS_A) { const uint4 * p = (const uint4 *)rowA(L, t); c0 = __ldg(p + lane); c1 = __ldg(p + lane + 32); if (lane < 8) c2 = __ldg(p + lane + 64); }
+        for (; t < NROWS_A; t += W) {
+            stg4[lane] = c0; stg4[lane + 32] = c1; if (lane < 8) stg4[lane + 64] = c2;
+            __syncwarp();
+            const int tn = t + W;
+            if (tn < NROWS_A) { const uint4 * p = (const uint4 *)rowA(L, tn); c0 = __ldg(p + lane); c1 = __ldg(p + lane + 32); if (lane < 8) c2 = __ldg(p + lane + 64); }
+            const unsigned * w = stg + lane * 9;
+            float a0, a1;
+            q8a_dot(w, packed, scales, first, lane, a0, a1);
+            a0 = warp_sum(a0); a1 = warp_sum(a1);
+            if (lane == 0) {
+                float * d0 = t < NQKV ? &s0->qkv[t] : t < NQKV + DI ? &s0->z[t - NQKV] : &s0->ab[t - NQKV - DI];
+                float * d1 = t < NQKV ? &s1->qkv[t] : t < NQKV + DI ? &s1->z[t - NQKV] : &s1->ab[t - NQKV - DI];
+                *d0 = a0; *d1 = a1;
+            }
+            __syncwarp();
+        }
+    } else {   // ---- phase A ----
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const float * hk = PP.p[k].h; float * xk = xs + k * XS_HALF;
@@ -531,6 +675,162 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
         }
     }
     grid_barrier(s0);
+    if constexpr (T2) {   // ---- phase B (RQK + PCS), GDN2: both tokens per item ----
+        const Params & P = PP.p[0];
+        const int row = __ldg(P.s_copy);
+        const float * conv_in = P.conv_base + (size_t)row * P.conv_stride;
+        const float * S_in    = P.ssm_base  + (size_t)row * P.ssm_stride;
+        float * const co_1 = PP.p[0].conv_out, * const co_2 = PP.p[1].conv_out;
+        float * const so_1 = PP.p[0].S_out,    * const so_2 = PP.p[1].S_out;
+        if (threadIdx.x < NVH) { hc[threadIdx.x] = 0; if (threadIdx.x == 0) fin[NVH] = 0; }
+        const int it_lo = (int)(((long long)blockIdx.x * (NVH * NCG)) / gridDim.x);
+        const int it_hi = (int)(((long long)(blockIdx.x + 1) * (NVH * NCG)) / gridDim.x);
+        int kh_c = -1, hv_c = -1;
+        float qs = 0.f, ks = 0.f, qs2 = 0.f, ks2 = 0.f, gexp = 0.f, beta = 0.f, gexp2 = 0.f, beta2 = 0.f;
+        for (int it = it_lo; it < it_hi; ++it) {
+            const int hv = it / (2 * NCG) + NKH * ((it / NCG) & 1);
+            const int cg = it % NCG, kh = hv % NKH;
+            const bool need_qk = kh != kh_c;
+            {
+                const int t = threadIdx.x;
+                if (need_qk) {
+                const int c = t < SD ? kh * SD + t : H + kh * SD + (t - SD);
+                const float * ci = conv_in + c * 3; const float * w = L.conv_w + c * 4;
+                const float x1 = __ldcg(&s0->qkv[c]), x2 = __ldcg(&s1->qkv[c]);
+                const float i0 = ci[0], i1 = ci[1], i2 = ci[2];
+                float y  = i0 * w[0] + i1 * w[1] + i2 * w[2] + x1 * w[3];
+                float y2 = i1 * w[0] + i2 * w[1] + x1 * w[2] + x2 * w[3];
+                y = silu(y); y2 = silu(y2);
+                const float sq = warp_sum(y * y), sq2 = warp_sum(y2 * y2);
+                if (lane == 0) { red[warp] = sq; red2[warp] = sq2; }
+                if (t < SD) { qn[t] = y; qn2[t] = y2; } else { kn[t - SD] = y; kn2[t - SD] = y2; }
+                }
+                if (t < CGC) {
+                    const int cv = 2 * H + hv * SD + cg * CGC + t;   // unique owner: read all, then write both planes
+                    const float * cvi = conv_in + cv * 3; const float * wv = L.conv_w + cv * 4;
+                    const float xv1 = __ldcg(&s0->qkv[cv]), xv2 = __ldcg(&s1->qkv[cv]);
+                    const float i0 = cvi[0], i1 = cvi[1], i2 = cvi[2];
+                    const float yv  = i0 * wv[0] + i1 * wv[1] + i2 * wv[2] + xv1 * wv[3];
+                    const float yv2 = i1 * wv[0] + i2 * wv[1] + xv1 * wv[2] + xv2 * wv[3];
+                    vv[t] = silu(yv); vv2[t] = silu(yv2);
+                    float * o1 = co_1 + cv * 3; o1[0] = i1; o1[1] = i2;  o1[2] = xv1;
+                    float * o2 = co_2 + cv * 3; o2[0] = i2; o2[1] = xv1; o2[2] = xv2;
+                }
+            }
+            __syncthreads();
+            if (need_qk) {
+            qs  = rsqrtf((red[0] + red[1] + red[2] + red[3]) / SD + P.eps_l2) * P.scale_l2;
+            ks  = rsqrtf((red[4] + red[5] + red[6] + red[7]) / SD + P.eps_l2) * P.scale_l2;
+            qs2 = rsqrtf((red2[0] + red2[1] + red2[2] + red2[3]) / SD + P.eps_l2) * P.scale_l2;
+            ks2 = rsqrtf((red2[4] + red2[5] + red2[6] + red2[7]) / SD + P.eps_l2) * P.scale_l2;
+            kh_c = kh;
+            }
+            if (hv != hv_c) {
+            const float dtb = __ldg(L.dt_bias + hv), sa = __ldg(L.ssm_a + hv);
+            const float al = __ldcg(&s0->ab[hv]) + dtb;
+            const float sp = al > 20.f ? al : logf(1.f + expf(al));
+            gexp = expf(sp * sa);
+            beta = 1.f / (1.f + expf(-__ldcg(&s0->ab[NVH + hv])));
+            const float al2 = __ldcg(&s1->ab[hv]) + dtb;
+            const float sp2 = al2 > 20.f ? al2 : logf(1.f + expf(al2));
+            gexp2 = expf(sp2 * sa);
+            beta2 = 1.f / (1.f + expf(-__ldcg(&s1->ab[NVH + hv])));
+            hv_c = hv;
+            }
+            const int col0 = cg * CGC + warp * 2;
+            const size_t toff = ((size_t)hv * SD + col0) * SD;
+            const float4 * si = (const float4 *)(S_in + toff) + lane;
+            float4 * so1 = (float4 *)(so_1 + toff) + lane;
+            float4 * so2 = (float4 *)(so_2 + toff) + lane;
+            float4 st[2];
+            st[0] = si[0]; st[1] = si[SD / 4];   // read the whole tile before any store (so2 may alias si)
+            float ssq = 0.f, ssq2 = 0.f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float4 a = st[j];
+                {   // token 1
+                const float4 q4 = *(const float4 *)(qn + 4 * lane), k4r = *(const float4 *)(kn + 4 * lane);
+                const float4 qv = make_float4(q4.x * qs, q4.y * qs, q4.z * qs, q4.w * qs);
+                const float4 kv4 = make_float4(k4r.x * ks, k4r.y * ks, k4r.z * ks, k4r.w * ks);
+                float kvd = warp_sum(a.x * kv4.x + a.y * kv4.y + a.z * kv4.z + a.w * kv4.w);
+                float delta = (vv[warp * 2 + j] - gexp * kvd) * beta;
+                a.x = gexp * a.x + kv4.x * delta; a.y = gexp * a.y + kv4.y * delta;
+                a.z = gexp * a.z + kv4.z * delta; a.w = gexp * a.w + kv4.w * delta;
+                float att = warp_sum(a.x * qv.x + a.y * qv.y + a.z * qv.z + a.w * qv.w) * rsqrtf((float)SD);
+                so1[j * SD / 4] = a;
+                if (lane == 0) s0->attn[hv * SD + col0 + j] = att;
+                ssq += att * att;
+                }
+                {   // token 2, from token 1's state
+                const float4 q4 = *(const float4 *)(qn2 + 4 * lane), k4r = *(const float4 *)(kn2 + 4 * lane);
+                const float4 qv = make_float4(q4.x * qs2, q4.y * qs2, q4.z * qs2, q4.w * qs2);
+                const float4 kv4 = make_float4(k4r.x * ks2, k4r.y * ks2, k4r.z * ks2, k4r.w * ks2);
+                float kvd = warp_sum(a.x * kv4.x + a.y * kv4.y + a.z * kv4.z + a.w * kv4.w);
+                float delta = (vv2[warp * 2 + j] - gexp2 * kvd) * beta2;
+                a.x = gexp2 * a.x + kv4.x * delta; a.y = gexp2 * a.y + kv4.y * delta;
+                a.z = gexp2 * a.z + kv4.z * delta; a.w = gexp2 * a.w + kv4.w * delta;
+                float att = warp_sum(a.x * qv.x + a.y * qv.y + a.z * qv.z + a.w * qv.w) * rsqrtf((float)SD);
+                so2[j * SD / 4] = a;
+                if (lane == 0) s1->attn[hv * SD + col0 + j] = att;
+                ssq2 += att * att;
+                }
+            }
+            __syncthreads();
+            if (lane == 0) { red[warp] = ssq; red2[warp] = ssq2; }
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                float t = 0.f, t2 = 0.f;
+                for (int i = 0; i < NW; ++i) { t += red[i]; t2 += red2[i]; }
+                s0->ssq[hv * NCG + cg] = t; s1->ssq[hv * NCG + cg] = t2; hc[hv]++;
+            }
+            __syncthreads();
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x < NVH && hc[threadIdx.x] != 0) {
+            const unsigned c = hc[threadIdx.x];
+            const unsigned old = atomicAdd(&s0->hcnt[threadIdx.x], c);
+            if ((old % NCG) + c == NCG) { fin[atomicAdd(&fin[NVH], 1u)] = threadIdx.x; }
+        }
+        __syncthreads();
+        const unsigned nf = fin[NVH];
+        if (nf) {
+            __threadfence();
+            for (unsigned f = threadIdx.x >> 7; f < nf; f += NT / SD) {
+                const int hv = fin[f], t = threadIdx.x & (SD - 1), i = hv * SD + t;
+#pragma unroll
+                for (int k = 0; k < 2; ++k) {
+                    Scratch * s = k ? s1 : s0;
+                    float tt = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NCG; ++q) tt += __ldcg(&s->ssq[hv * NCG + q]);
+                    const float fh = rsqrtf(tt / SD + P.eps_gated);
+                    const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * gate_act<G>(__ldcg(&s->z[i]));
+                    if constexpr (T2 == 3) {
+                        const float amax = warp_reduce_max<32>(fabsf(v));
+                        const float bs = warp_sum(v);
+                        const float d = amax / 127.0f;
+                        const int q = amax == 0.f ? 0 : int(roundf(v / d));
+                        const int other = __shfl_down_sync(0xffffffffu, q, 2);
+                        const int block = i >> 5;
+                        if (lane == 0) s->q8c_ds[block] = __half22float2(make_half2(d, bs));
+                        if ((lane & 2) == 0) {
+                            const int half = block >> 6;
+                            const int lb = block & 63;
+                            const int j = (lane & 15) >> 2;
+                            const int field = ((lane >> 4) * 2) + (lane & 1);
+                            const int slot = ((half * 8 + (lb & 1) * 4 + j) * 32 + (lb >> 1)) * 4 + field;
+                            ((unsigned *)s->q8c_pk)[slot] = (unsigned(q) & 65535u) | (unsigned(other) << 16);
+                        }
+                    } else {
+                        s->xg[i] = v;
+                        const float bs = warp_sum(v);
+                        if (lane == 0) s->sg[i >> 5] = bs;
+                    }
+                }
+            }
+        }
+    } else
 #pragma unroll
     for (int k = 0; k < 2; ++k) {   // ---- phase B (RQK + PCS), one sequence at a time ----
         const Params & P = PP.p[k];
@@ -636,6 +936,19 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
     }
     grid_barrier(s0);
     {   // ---- phase C ----
+        if constexpr (T2) {   // q/k conv state of both snapshot planes from the one source row
+            const Params & P = PP.p[0];
+            const int row = __ldg(P.s_copy);
+            const float * conv_in = P.conv_base + (size_t)row * P.conv_stride;
+            float * const co_1 = PP.p[0].conv_out, * const co_2 = PP.p[1].conv_out;
+            for (int c = blockIdx.x * NT + threadIdx.x; c < 2 * H; c += gridDim.x * NT) {
+                const float * ci = conv_in + c * 3;
+                const float a = ci[1], b = ci[2];   // read before the plane-0 store (may alias ci)
+                const float x1 = __ldcg(&s0->qkv[c]), x2 = __ldcg(&s1->qkv[c]);
+                float * o1 = co_1 + c * 3; o1[0] = a; o1[1] = b;  o1[2] = x1;
+                float * o2 = co_2 + c * 3; o2[0] = b; o2[1] = x1; o2[2] = x2;
+            }
+        } else
 #pragma unroll
         for (int k = 0; k < 2; ++k) {
             const Params & P = PP.p[k];
@@ -647,57 +960,413 @@ __global__ void __launch_bounds__(NT, 3) gdn_fused2(const Params2 PP) {
                 co[0] = a; co[1] = b; co[2] = __ldcg(&P.s->qkv[c]);
             }
         }
-        // pass 1: chunks 0..31 (words 0..8 of each lane) of every row of this warp, both sequences; partials -> smem
-        const uint4 * const rp0 = (const uint4 *)(L.out + (size_t)gw * ROW_O);
-        const size_t rstep = (size_t)W * (ROW_O / 16);   // uint4 per W rows
-        float * const pa = (float *)stg + lane;          // [ri][seq][lane] in the warp's phase-C-idle stage words
-        uint4 c0, c1, c2;
-        if (gw < H) { c0 = __ldg(rp0 + lane); c1 = __ldg(rp0 + 32 + lane); c2 = __ldg(rp0 + 64 + lane); }
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const Scratch * s = PP.p[k].s;
-            for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
-                *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + i));
-        }
-        if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? s1 : s0)->sg) + (threadIdx.x & 15));
-        __syncthreads();
-        {
-            const uint4 * p = rp0;
-#pragma unroll 1
-            for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
-                const uint4 a0 = c0, a1 = c1, a2 = c2;
-                if (r + W < H)
-                { c0 = __ldg(p + rstep + lane); c1 = __ldg(p + rstep + 32 + lane); c2 = __ldg(p + rstep + 64 + lane); }
-                float v0, v1;
-                dot2v2(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w, a2.x, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
-                pa[ri * 64] = v0; pa[ri * 64 + 32] = v1;
+        if constexpr (T2 == 3) {
+            // Single-pass Q8C over repacked ssm_out (no pass-2 re-read, no pa[] staging)
+            uint4 * const c_pk = reinterpret_cast<uint4 *>(smem);         // 1024 uint4s = 16384 B
+            float2 * const c_ds = reinterpret_cast<float2 *>(c_pk + 1024); // 256 float2s = 2048 B
+            static_assert(1024 * 4 + 256 * 2 <= SMEM3_FLOATS, "Q8C phase C smem");
+            const uint4 * const rp0 = (const uint4 *)(L.out + (size_t)gw * ROW_O);
+            const size_t rstep = (size_t)W * (ROW_O / 16);
+            uint4 c0, c1, c2;
+            if (gw < H) { c0 = __ldg(rp0 + lane); c1 = __ldg(rp0 + 32 + lane); c2 = __ldg(rp0 + 64 + lane); }
+            for (int i = threadIdx.x; i < 512; i += NT) {
+                c_pk[i]       = __ldcg(&s0->q8c_pk[i]);
+                c_pk[512 + i] = __ldcg(&s1->q8c_pk[i]);
             }
-        }
-        // pass 2: chunks 32..63 (words 9..17): word-group 2 is re-read (9..11), then 3 and the tail
-        __syncthreads();   // every warp is done with the first-half inputs
-#pragma unroll
-        for (int k = 0; k < 2; ++k) {
-            const Scratch * s = PP.p[k].s;
-            for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
-                *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + H + i));
-        }
-        if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? s1 : s0)->sg) + 16 + (threadIdx.x & 15));
-        __syncthreads();
-        {
+            if (threadIdx.x < 128) {
+                c_ds[threadIdx.x]       = __ldcg(&s0->q8c_ds[threadIdx.x]);
+                c_ds[128 + threadIdx.x] = __ldcg(&s1->q8c_ds[threadIdx.x]);
+            }
+            __syncthreads();
             const uint4 * p = rp0;
 #pragma unroll 1
-            for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
-                // no prefetch here: one extra row in flight costs 16 B of spills at the 80-register cap (3 blocks/SM)
-                const uint4 b2 = __ldg(p + 64 + lane), b3 = __ldg(p + 96 + lane); const uint2 bt = __ldg((const uint2 *)(p + 128) + lane);
-                float v0, v1;
-                dot2v2(b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w, bt.x, bt.y, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
-                float acc0 = pa[ri * 64] + v0;
-                float acc1 = pa[ri * 64 + 32] + v1;
+            for (int r = gw; r < H; r += W, p += rstep) {
+                const uint4 c3 = __ldg(p + 96 + lane);
+                const uint2 ct = __ldg((const uint2 *)(p + 128) + lane);
+                float acc0 = 0.f, acc1 = 0.f;
+                {
+                    const unsigned w0[9] = { c0.x, c0.y, c0.z, c0.w, c1.x, c1.y, c1.z, c1.w, c2.x };
+                    q8c_dot_chunk(w0, c_pk, c_ds, 0, lane, acc0, acc1);
+                }
+                const unsigned b2y = c2.y, b2z = c2.z, b2w = c2.w;
+                if (r + W < H) {
+                    c0 = __ldg(p + rstep + lane);
+                    c1 = __ldg(p + rstep + 32 + lane);
+                    c2 = __ldg(p + rstep + 64 + lane);
+                }
+                {
+                    const unsigned w1[9] = { b2y, b2z, b2w, c3.x, c3.y, c3.z, c3.w, ct.x, ct.y };
+                    q8c_dot_chunk(w1, c_pk, c_ds, 1, lane, acc0, acc1);
+                }
                 acc0 = warp_sum(acc0);
                 acc1 = warp_sum(acc1);
-                if (lane == 0) { PP.p[0].out[r] = G == 0 ? PP.p[0].h[r] + acc0 : acc0; PP.p[1].out[r] = G == 0 ? PP.p[1].h[r] + acc1 : acc1; }
+                if (lane == 0) {
+                    PP.p[0].out[r] = G == 0 ? PP.p[0].h[r] + acc0 : acc0;
+                    PP.p[1].out[r] = G == 0 ? PP.p[1].h[r] + acc1 : acc1;
+                }
+            }
+        } else {
+            // pass 1: chunks 0..31 (words 0..8 of each lane) of every row of this warp, both sequences; partials -> smem
+            const uint4 * const rp0 = (const uint4 *)(L.out + (size_t)gw * ROW_O);
+            const size_t rstep = (size_t)W * (ROW_O / 16);   // uint4 per W rows
+            float * const pa = (float *)stg + lane;          // [ri][seq][lane] in the warp's phase-C-idle stage words
+            uint4 c0, c1, c2;
+            if (gw < H) { c0 = __ldg(rp0 + lane); c1 = __ldg(rp0 + 32 + lane); c2 = __ldg(rp0 + 64 + lane); }
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const Scratch * s = PP.p[k].s;
+                for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
+                    *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + i));
+            }
+            if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? s1 : s0)->sg) + (threadIdx.x & 15));
+            __syncthreads();
+            {
+                const uint4 * p = rp0;
+#pragma unroll 1
+                for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
+                    const uint4 a0 = c0, a1 = c1, a2 = c2;
+                    if (r + W < H)
+                    { c0 = __ldg(p + rstep + lane); c1 = __ldg(p + rstep + 32 + lane); c2 = __ldg(p + rstep + 64 + lane); }
+                    float v0, v1;
+                    dot2v2(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w, a2.x, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
+                    pa[ri * 64] = v0; pa[ri * 64 + 32] = v1;
+                }
+            }
+            // pass 2: chunks 32..63 (words 9..17): word-group 2 is re-read (9..11), then 3 and the tail
+            __syncthreads();   // every warp is done with the first-half inputs
+#pragma unroll
+            for (int k = 0; k < 2; ++k) {
+                const Scratch * s = PP.p[k].s;
+                for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
+                    *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + H + i));
+            }
+            if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? s1 : s0)->sg) + 16 + (threadIdx.x & 15));
+            __syncthreads();
+            {
+                const uint4 * p = rp0;
+#pragma unroll 1
+                for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
+                    // no prefetch here: one extra row in flight costs 16 B of spills at the 80-register cap (3 blocks/SM)
+                    const uint4 b2 = __ldg(p + 64 + lane), b3 = __ldg(p + 96 + lane); const uint2 bt = __ldg((const uint2 *)(p + 128) + lane);
+                    float v0, v1;
+                    dot2v2(b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w, bt.x, bt.y, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
+                    float acc0 = pa[ri * 64] + v0;
+                    float acc1 = pa[ri * 64 + 32] + v1;
+                    acc0 = warp_sum(acc0);
+                    acc1 = warp_sum(acc1);
+                    if (lane == 0) { PP.p[0].out[r] = G == 0 ? PP.p[0].h[r] + acc0 : acc0; PP.p[1].out[r] = G == 0 ? PP.p[1].h[r] + acc1 : acc1; }
+                }
             }
         }
+    }
+}
+
+// GDN-T4 (GGML_CUDA_OCCAMY_GDN_T4=1, Qwen4 G=1 window only): verify window of ONE sequence with NTOK = 3 or 4 tokens
+// (gated_delta_net K = NTOK) as one launch. p[k] = token k+1: h/out row k, own scratch, conv/ssm plane of the state after
+// token k+1; all read the p[0] source row. Per token every value is the expression of the n=1 G=1 RP kernel run as a
+// sequential chain (token k+1 starts from token k's planes), as GDN2 does for two tokens:
+//   A: tokens in pairs with the GDN2 phase A (an odd last token alone, dot2v); the K=2048 rows are read once per pair.
+//   B: one RQK+PCS item loop; conv1d over the sliding window [c0,c1,c2,x1..xN]; per state tile one read, the tokens
+//      continue from the registers, one plane store each. q/k/v, sums and gates live in the phase-B-idle dynamic smem.
+//   C: q/k conv planes, then ssm_out per token pair as the GDN2 two-pass K split, an odd last token as the RP phase C.
+struct ParamsT { Params p[4]; };
+// scratch of token k without a dynamic index into the kernel parameters
+template <int NTOK> __device__ __forceinline__ Scratch * tok_s(const ParamsT & PP, int k) {
+    Scratch * s = PP.p[0].s;
+#pragma unroll
+    for (int j = 1; j < NTOK; ++j) { if (k == j) s = PP.p[j].s; }
+    return s;
+}
+__device__ __forceinline__ float * rowA_dst(Scratch * s, int t) {
+    return t < NQKV ? &s->qkv[t] : t < NQKV + DI ? &s->z[t - NQKV] : &s->ab[t - NQKV - DI];
+}
+// phase A for tokens a (and b when TWO): xs/sums of token k at xs + k * XS_HALF, sums + 32 k (G=1: xs = h)
+template <bool TWO>
+__device__ __forceinline__ void tA_pass(const Params & pa, const Params & pb, const Layer & L, float * xs, float2 * sums, unsigned * stg) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * NW + warp, W = gridDim.x * NW;
+    uint4 * const stg4 = (uint4 *)stg;
+#pragma unroll
+    for (int k = 0; k < (TWO ? 2 : 1); ++k) {
+        const float * hk = k ? pb.h : pa.h; float * xk = xs + k * XS_HALF;
+        for (int i = threadIdx.x; i < H; i += NT) { xk[(i >> 6) * CH + (i & 63)] = hk[i]; }
+        __syncthreads();
+        block_sums(xk, sums + 32 * k, H);
+    }
+    const float * xc0 = xs + lane * CH, * xc1 = xs + XS_HALF + lane * CH;
+    const float2 sx0 = sums[lane], sx1 = TWO ? sums[32 + lane] : sx0;
+    uint4 c0, c1, c2;
+    int t = gw;
+    if (t < NROWS_A) { const uint4 * p = (const uint4 *)rowA(L, t); c0 = __ldg(p + lane); c1 = __ldg(p + lane + 32); if (lane < 8) c2 = __ldg(p + lane + 64); }
+    for (; t < NROWS_A; t += W) {
+        stg4[lane] = c0; stg4[lane + 32] = c1; if (lane < 8) stg4[lane + 64] = c2;
+        __syncwarp();
+        const int tn = t + W;
+        if (tn < NROWS_A) { const uint4 * p = (const uint4 *)rowA(L, tn); c0 = __ldg(p + lane); c1 = __ldg(p + lane + 32); if (lane < 8) c2 = __ldg(p + lane + 64); }
+        const unsigned * w = stg + lane * 9;
+        if constexpr (TWO) {
+            float a0, a1;
+            dot2v2(w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], xc0, sx0, xc1, sx1, a0, a1);
+            a0 = warp_sum(a0); a1 = warp_sum(a1);
+            if (lane == 0) { *rowA_dst(pa.s, t) = a0; *rowA_dst(pb.s, t) = a1; }
+        } else {
+            const float a = warp_sum(dot2w(w, xc0, sx0));
+            if (lane == 0) { *rowA_dst(pa.s, t) = a; }
+        }
+        __syncwarp();
+    }
+}
+// phase C (ssm_out, G=1) for the token pair (pa, pb): the GDN2 two-pass K split, partials in the warp's stage words
+__device__ __forceinline__ void tC_pair(const Params & pa, const Params & pb, const uint8_t * Lout, float * xs, float2 * sums, unsigned * stg) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * NW + warp, W = gridDim.x * NW;
+    const Scratch * const sa = pa.s, * const sb = pb.s;
+    const uint4 * const rp0 = (const uint4 *)(Lout + (size_t)gw * ROW_O);
+    const size_t rstep = (size_t)W * (ROW_O / 16);
+    float * const part = (float *)stg + lane;   // [ri][token][lane]
+    uint4 c0, c1, c2;
+    if (gw < H) { c0 = __ldg(rp0 + lane); c1 = __ldg(rp0 + 32 + lane); c2 = __ldg(rp0 + 64 + lane); }
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const Scratch * s = k ? sb : sa;
+        for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
+            *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + i));
+    }
+    if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? sb : sa)->sg) + (threadIdx.x & 15));
+    __syncthreads();
+    {
+        const uint4 * p = rp0;
+#pragma unroll 1
+        for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
+            const uint4 a0 = c0, a1 = c1, a2 = c2;
+            if (r + W < H)
+            { c0 = __ldg(p + rstep + lane); c1 = __ldg(p + rstep + 32 + lane); c2 = __ldg(p + rstep + 64 + lane); }
+            float v0, v1;
+            dot2v2(a0.x, a0.y, a0.z, a0.w, a1.x, a1.y, a1.z, a1.w, a2.x, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
+            part[ri * 64] = v0; part[ri * 64 + 32] = v1;
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const Scratch * s = k ? sb : sa;
+        for (int i = 4 * threadIdx.x; i < H; i += 4 * NT)
+            *(float4 *)(xs + k * XS_HALF + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(s->xg + H + i));
+    }
+    if (threadIdx.x < 32) ((float4 *)(sums + 32 * (threadIdx.x >> 4)))[threadIdx.x & 15] = __ldcg((const float4 *)(((threadIdx.x >> 4) ? sb : sa)->sg) + 16 + (threadIdx.x & 15));
+    __syncthreads();
+    {
+        const uint4 * p = rp0;
+#pragma unroll 1
+        for (int r = gw, ri = 0; r < H; r += W, ++ri, p += rstep) {
+            const uint4 b2 = __ldg(p + 64 + lane), b3 = __ldg(p + 96 + lane); const uint2 bt = __ldg((const uint2 *)(p + 128) + lane);
+            float v0, v1;
+            dot2v2(b2.y, b2.z, b2.w, b3.x, b3.y, b3.z, b3.w, bt.x, bt.y, xs + lane * CH, sums[lane], xs + XS_HALF + lane * CH, sums[32 + lane], v0, v1);
+            float acc0 = part[ri * 64] + v0;
+            float acc1 = part[ri * 64 + 32] + v1;
+            acc0 = warp_sum(acc0);
+            acc1 = warp_sum(acc1);
+            if (lane == 0) { pa.out[r] = acc0; pb.out[r] = acc1; }
+        }
+    }
+}
+// phase C (ssm_out, G=1) for one token: the RP phase C of the n=1 kernel (full K in xs)
+__device__ __forceinline__ void tC_single(const Params & pa, const uint8_t * Lout, float * xs, float2 * sums) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int gw = blockIdx.x * NW + warp, W = gridDim.x * NW;
+    for (int i = 4 * threadIdx.x; i < DI; i += 4 * NT)
+        *(float4 *)(xs + (i >> 6) * CH + (i & 63)) = __ldcg((const float4 *)(pa.s->xg + i));
+    if (threadIdx.x < DI / 128) ((float4 *)sums)[threadIdx.x] = __ldcg((const float4 *)(pa.s->sg) + threadIdx.x);
+    __syncthreads();
+    unsigned a[18];
+    int r = gw;
+    if (r < H) ldrp(Lout, r, lane, a);
+    for (; r < H; r += W) {
+        unsigned b[18];
+        const int rn = r + W;
+        if (rn < H) ldrp(Lout, rn, lane, b);
+        float acc = dot2v(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8], xs + lane * CH, sums[lane]) +
+                    dot2v(a[9], a[10], a[11], a[12], a[13], a[14], a[15], a[16], a[17], xs + (lane + 32) * CH, sums[lane + 32]);
+        acc = warp_sum(acc);
+        if (lane == 0) pa.out[r] = acc;
+#pragma unroll
+        for (int j = 0; j < 18; ++j) a[j] = b[j];
+    }
+}
+template <int NTOK>
+__global__ void __launch_bounds__(NT, 3) gdn_fusedT(const ParamsT PP) {
+    static_assert(NTOK == 3 || NTOK == 4, "GDN-T4 covers 3 and 4 tokens");
+    constexpr int G = 1;
+    extern __shared__ float smem[];
+    __shared__ unsigned hc[NVH], fin[NVH + 1];
+    float * xs = smem;
+    float2 * sums = (float2 *)(smem + DI / 64 * CH);
+    unsigned * stg = (unsigned *)(smem + SMEM_FLOATS) + (threadIdx.x >> 5) * STW_RP;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const Layer & L = PP.p[0].L;
+    Scratch * const s0 = PP.p[0].s;
+
+    // ---- phase A: token pairs ----
+    tA_pass<true>(PP.p[0], PP.p[1], L, xs, sums, stg);
+    __syncthreads();   // every warp is done with the first pair's xs
+    tA_pass<NTOK == 4>(PP.p[2], PP.p[NTOK - 1], L, xs, sums, stg);
+    grid_barrier(s0);
+    {   // ---- phase B (RQK + PCS), all tokens per item ----
+        float * const qn = smem;                  // [NTOK][SD]
+        float * const kn = qn + NTOK * SD;        // [NTOK][SD]
+        float * const vv = kn + NTOK * SD;        // [NTOK][CGC]
+        float * const rb = vv + NTOK * CGC;       // [NTOK][NW]
+        float * const sc = rb + NTOK * NW;        // [NTOK][4]: qs, ks, gexp, beta
+        static_assert(2 * NTOK * SD + NTOK * (CGC + NW + 4) <= SMEM_FLOATS, "phase B smem");
+        const Params & P = PP.p[0];
+        const int row = __ldg(P.s_copy);
+        const float * conv_in = P.conv_base + (size_t)row * P.conv_stride;
+        const float * S_in    = P.ssm_base  + (size_t)row * P.ssm_stride;
+        if (threadIdx.x < NVH) { hc[threadIdx.x] = 0; if (threadIdx.x == 0) fin[NVH] = 0; }
+        const int it_lo = (int)(((long long)blockIdx.x * (NVH * NCG)) / gridDim.x);
+        const int it_hi = (int)(((long long)(blockIdx.x + 1) * (NVH * NCG)) / gridDim.x);
+        int kh_c = -1, hv_c = -1;
+        for (int it = it_lo; it < it_hi; ++it) {
+            const int hv = it / (2 * NCG) + NKH * ((it / NCG) & 1);
+            const int cg = it % NCG, kh = hv % NKH;
+            const bool need_qk = kh != kh_c, need_g = hv != hv_c;
+            const int t = threadIdx.x;
+            if (need_qk) {
+                const int c = t < SD ? kh * SD + t : H + kh * SD + (t - SD);
+                const float * ci = conv_in + c * 3; const float * w = L.conv_w + c * 4;
+                float u[NTOK + 3];
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) u[3 + k] = __ldcg(&PP.p[k].s->qkv[c]);
+                u[0] = ci[0]; u[1] = ci[1]; u[2] = ci[2];
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) {
+                    float y = u[k] * w[0] + u[k + 1] * w[1] + u[k + 2] * w[2] + u[k + 3] * w[3];
+                    y = silu(y);
+                    const float sq = warp_sum(y * y);
+                    if (lane == 0) rb[k * NW + warp] = sq;
+                    if (t < SD) qn[k * SD + t] = y; else kn[k * SD + t - SD] = y;
+                }
+            }
+            if (t < CGC) {
+                const int cv = 2 * H + hv * SD + cg * CGC + t;   // unique owner: read all, then write every plane
+                const float * cvi = conv_in + cv * 3; const float * wv = L.conv_w + cv * 4;
+                float u[NTOK + 3];
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) u[3 + k] = __ldcg(&PP.p[k].s->qkv[cv]);
+                u[0] = cvi[0]; u[1] = cvi[1]; u[2] = cvi[2];
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) {
+                    const float yv = u[k] * wv[0] + u[k + 1] * wv[1] + u[k + 2] * wv[2] + u[k + 3] * wv[3];
+                    vv[k * CGC + t] = silu(yv);
+                }
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) { float * o = PP.p[k].conv_out + cv * 3; o[0] = u[k + 1]; o[1] = u[k + 2]; o[2] = u[k + 3]; }
+            }
+            __syncthreads();
+            if (t < NTOK) {   // token t's l2 scales and gates, the n=1 expressions
+                const float * r = rb + t * NW;
+                float * const q = sc + 4 * t;
+                if (need_qk) {
+                    q[0] = rsqrtf((r[0] + r[1] + r[2] + r[3]) / SD + P.eps_l2) * P.scale_l2;
+                    q[1] = rsqrtf((r[4] + r[5] + r[6] + r[7]) / SD + P.eps_l2) * P.scale_l2;
+                }
+                if (need_g) {
+                    const Scratch * s = tok_s<NTOK>(PP, t);
+                    const float al = __ldcg(&s->ab[hv]) + __ldg(L.dt_bias + hv);
+                    const float sp = al > 20.f ? al : logf(1.f + expf(al));
+                    q[2] = expf(sp * __ldg(L.ssm_a + hv));
+                    q[3] = 1.f / (1.f + expf(-__ldcg(&s->ab[NVH + hv])));
+                }
+            }
+            kh_c = kh; hv_c = hv;
+            __syncthreads();
+            const int col0 = cg * CGC + warp * 2;
+            const size_t toff = ((size_t)hv * SD + col0) * SD;
+            const float4 * si = (const float4 *)(S_in + toff) + lane;
+            float4 st[2];
+            st[0] = si[0]; st[1] = si[SD / 4];   // the whole tile before any store (the last plane may alias si)
+            float ssq[NTOK];
+#pragma unroll
+            for (int k = 0; k < NTOK; ++k) ssq[k] = 0.f;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                float4 a = st[j];
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) {   // token k+1 continues from token k's state
+                    const float qs = sc[4 * k], ks = sc[4 * k + 1], gexp = sc[4 * k + 2], beta = sc[4 * k + 3];
+                    const float4 q4 = *(const float4 *)(qn + k * SD + 4 * lane), k4r = *(const float4 *)(kn + k * SD + 4 * lane);
+                    const float4 qv = make_float4(q4.x * qs, q4.y * qs, q4.z * qs, q4.w * qs);
+                    const float4 kv4 = make_float4(k4r.x * ks, k4r.y * ks, k4r.z * ks, k4r.w * ks);
+                    float kvd = warp_sum(a.x * kv4.x + a.y * kv4.y + a.z * kv4.z + a.w * kv4.w);
+                    float delta = (vv[k * CGC + warp * 2 + j] - gexp * kvd) * beta;
+                    a.x = gexp * a.x + kv4.x * delta; a.y = gexp * a.y + kv4.y * delta;
+                    a.z = gexp * a.z + kv4.z * delta; a.w = gexp * a.w + kv4.w * delta;
+                    float att = warp_sum(a.x * qv.x + a.y * qv.y + a.z * qv.z + a.w * qv.w) * rsqrtf((float)SD);
+                    ((float4 *)(PP.p[k].S_out + toff) + lane)[j * SD / 4] = a;
+                    if (lane == 0) PP.p[k].s->attn[hv * SD + col0 + j] = att;
+                    ssq[k] += att * att;
+                }
+            }
+            __syncthreads();
+            if (lane == 0) {
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) rb[k * NW + warp] = ssq[k];
+            }
+            __syncthreads();
+            if (t < NTOK) {
+                float tt = 0.f;
+                for (int i = 0; i < NW; ++i) tt += rb[t * NW + i];
+                tok_s<NTOK>(PP, t)->ssq[hv * NCG + cg] = tt;
+                if (t == 0) hc[hv]++;
+            }
+            __syncthreads();
+        }
+        __threadfence();
+        __syncthreads();
+        if (threadIdx.x < NVH && hc[threadIdx.x] != 0) {
+            const unsigned c = hc[threadIdx.x];
+            const unsigned old = atomicAdd(&s0->hcnt[threadIdx.x], c);
+            if ((old % NCG) + c == NCG) { fin[atomicAdd(&fin[NVH], 1u)] = threadIdx.x; }
+        }
+        __syncthreads();
+        const unsigned nf = fin[NVH];
+        if (nf) {
+            __threadfence();
+            for (unsigned f = threadIdx.x >> 7; f < nf; f += NT / SD) {
+                const int hv = fin[f], t = threadIdx.x & (SD - 1), i = hv * SD + t;
+#pragma unroll
+                for (int k = 0; k < NTOK; ++k) {
+                    Scratch * s = PP.p[k].s;
+                    float tt = 0.f;
+#pragma unroll
+                    for (int q = 0; q < NCG; ++q) tt += __ldcg(&s->ssq[hv * NCG + q]);
+                    const float fh = rsqrtf(tt / SD + P.eps_gated);
+                    const float v = __ldcg(&s->attn[i]) * fh * __ldg(L.ssm_norm + t) * gate_act<G>(__ldcg(&s->z[i]));
+                    s->xg[i] = v;
+                    const float bs = warp_sum(v);
+                    if (lane == 0) s->sg[i >> 5] = bs;
+                }
+            }
+        }
+    }
+    grid_barrier(s0);
+    {   // ---- phase C: q/k conv planes from the one source row, then ssm_out ----
+        const Params & P = PP.p[0];
+        const int row = __ldg(P.s_copy);
+        const float * conv_in = P.conv_base + (size_t)row * P.conv_stride;
+        for (int c = blockIdx.x * NT + threadIdx.x; c < 2 * H; c += gridDim.x * NT) {
+            const float * ci = conv_in + c * 3;
+            float u[NTOK + 3];
+            u[1] = ci[1]; u[2] = ci[2];   // read before any plane store (the last plane may alias ci)
+#pragma unroll
+            for (int k = 0; k < NTOK; ++k) u[3 + k] = __ldcg(&PP.p[k].s->qkv[c]);
+#pragma unroll
+            for (int k = 0; k < NTOK; ++k) { float * o = PP.p[k].conv_out + c * 3; o[0] = u[k + 1]; o[1] = u[k + 2]; o[2] = u[k + 3]; }
+        }
+        tC_pair(PP.p[0], PP.p[1], L.out, xs, sums, stg);
+        __syncthreads();   // every warp is done with the first pair's xs
+        if constexpr (NTOK == 4) { tC_pair(PP.p[2], PP.p[3], L.out, xs, sums, stg); }
+        else                     { tC_single(PP.p[2], L.out, xs, sums); }
     }
 }
 
@@ -707,8 +1376,14 @@ struct DevState {
     int grid_rp = 0;   // GDN3 card B: grid of the REPACK variant (co-resident blocks only)
     Scratch * scratch2 = nullptr;   // D1BF: second sequence's scratch
     int grid2 = 0;                  // D1BF: grid of gdn_fused2 (co-resident, <= grid_rp)
+    bool q8a = false;
+    bool q8c = false;
+    int gridT2 = 0;                 // GDN2: grid of gdn_fused2<1> (co-resident, <= grid_rp)
     // Q4-N8: grids of the G=1 (Qwen4) variants = min(G=0 grid, measured G=1 occupancy); set only with GGML_CUDA_OCCAMY_GDN_Q4
     int grid_q4 = 0, grid_rp_q4 = 0, grid2_q4 = 0;
+    int gridT2_q4 = 0;              // Q4-T2: grid of gdn_fused2<1, 1> (Qwen4 MTP1 verify window, co-resident, <= grid_rp)
+    int gridT4_q4[2] = { 0, 0 };    // GDN-T4: grids of gdn_fusedT<3> / <4> (co-resident, <= grid_rp)
+    Scratch * scratchT[2] = { nullptr, nullptr };   // GDN-T4: scratch of tokens 3 and 4 (tokens 1/2: scratch, scratch2)
 };
 __global__ void rp_pack(const unsigned * __restrict__ src, unsigned * __restrict__ dst) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;   // H * 576 words
@@ -728,14 +1403,25 @@ static bool pc_share() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_P
 static bool pref() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_PREF") && qk_reuse() && pc_share() && !env_flag("GGML_CUDA_OCCAMY_GDN_3L"); return on; }
 // GDN3 card B, default OFF: packed ssm_out layout for phase C (QKREUSE+PCSHARE fused path only; PREF is not combined)
 static bool repack() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_REPACK") && qk_reuse() && pc_share() && !env_flag("GGML_CUDA_OCCAMY_GDN_3L"); return on; }
-// D1BF, default OFF: one gdn_fused2 launch for the N2SPLIT two-sequence window (REPACK path only)
-// Q4-O1, default OFF: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual). Kernel variant
-// G=1 is instantiated below; the Qwen4 matcher branch is not written yet, so with the flag on only a diagnostic is printed.
+// Q4-O1: Qwen4 GDN window (sigmoid gate, merged qkv_gate/beta_alpha views, HC residual), kernel variants G=1.
 static bool gdn_q4() { static const bool on = [](){ const char * e = getenv("GGML_CUDA_OCCAMY_GDN_Q4"); return e == nullptr || atoi(e) != 0; }(); return on; }  // default ON (cert adopt); =0 opts out
 template __global__ void gdn_fused<0, 1, 1, 0, 1, 1>(Params);
 template __global__ void gdn_fused<0, 0, 0, 0, 0, 1>(Params);
-template __global__ void gdn_fused2<1>(const Params2);
+template __global__ void gdn_fused2<0, 1>(const Params2);
+template __global__ void gdn_fused2<1, 1>(const Params2);
+// D1BF, default OFF: one gdn_fused2 launch for the N2SPLIT two-sequence window (REPACK path only)
 static bool n2gdn() { static const bool on = env_flag("GGML_CUDA_OCCAMY_N2GDN") && repack(); return on; }
+// GDN2, default OFF: one gdn_fused2<1> launch for the two-token single-sequence MTP1 verify window (REPACK path only)
+static bool t2gdn() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_T2") && repack(); return on; }
+// Q4-T2: the same verify window for Qwen4 (gdn_fused2<1, 1>), on with GDN_T2 and GDN_Q4; GGML_CUDA_OCCAMY_GDN_Q4_T2=0 opts out
+static bool t2q4() {
+    static const bool on = [](){ const char * e = getenv("GGML_CUDA_OCCAMY_GDN_Q4_T2"); return t2gdn() && gdn_q4() && (e == nullptr || atoi(e) != 0); }();
+    return on;
+}
+// GDN-T4, default OFF: Qwen4 verify window with 3 or 4 tokens of one sequence (gated_delta_net K = 3/4) as one
+// gdn_fusedT<3|4> launch; needs the REPACK path and GDN_Q4, independent of GDN_T2
+static bool t4q4() { static const bool on = env_flag("GGML_CUDA_OCCAMY_GDN_T4") && repack() && gdn_q4(); return on; }
+static long g_launch_t2 = 0;    // GDN2 dispatch counter
 static long g_launch_n2 = 0;    // D1BF dispatch counter
 static long g_launch_pf = 0;    // GDN1 dispatch counter
 static long g_launch_rp = 0;    // GDN3 card B dispatch counter
@@ -804,7 +1490,7 @@ static DevState & dev_state(int device) {
                 if (d.grid2 * NW * N2R < H) { d.grid2 = 0; }   // phase C holds at most N2R rows per warp
                 if (gdn_q4()) {   // Q4-N8: the G=1 two-sequence kernel gets its own co-residency-checked grid
                     int per_sm2q = 0;
-                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2q, gdn_fused2<1>, NT, SMEM3_FLOATS * sizeof(float)));
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm2q, gdn_fused2<0, 1>, NT, SMEM3_FLOATS * sizeof(float)));
                     d.grid2_q4 = std::min(per_sm2q * nsm, d.grid_rp);
                     if (d.grid2_q4 * NW * N2R < H) { d.grid2_q4 = 0; }
                     fprintf(stderr, "occamy-gdn: q4 n2gdn variant %d blocks/SM -> grid %d\n", per_sm2q, d.grid2_q4);
@@ -814,6 +1500,59 @@ static DevState & dev_state(int device) {
                     CUDA_CHECK(cudaMemset(d.scratch2, 0, sizeof(Scratch)));
                 }
                 fprintf(stderr, "occamy-gdn: n2gdn variant %d blocks/SM -> grid %d (smem %zu B dyn)\n", per_sm2, d.grid2, SMEM3_FLOATS * sizeof(float));
+            }
+            if (t2gdn()) {
+                int per_smt = 0;
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_smt, gdn_fused2<1>, NT, SMEM3_FLOATS * sizeof(float)));
+                d.gridT2 = std::min(per_smt * nsm, d.grid_rp);
+                if (d.gridT2 * NW * N2R < H) { d.gridT2 = 0; }   // phase C holds at most N2R rows per warp
+                if (env_flag("GGML_CUDA_OCCAMY_GDN_T2_Q8A")) {
+                    int q8_residency = 0;
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&q8_residency, gdn_fused2<2>, NT, SMEM3_FLOATS * sizeof(float)));
+                    d.q8a = ggml_cuda_occamy_allows(device, GGML_CUDA_OCCAMY_F_GDN_Q8, "GGML_CUDA_OCCAMY_GDN_T2_Q8A") &&
+                            per_smt == 3 && q8_residency == per_smt && d.gridT2 == per_smt * nsm;
+                    std::fprintf(stderr, "N82_ADMISSION original_blocks=%d candidate_blocks=%d grid=%d admitted=%d\n",
+                                 per_smt, q8_residency, d.gridT2, int(d.q8a));
+                }
+                if (env_flag("GGML_CUDA_OCCAMY_GDN_T2_Q8C")) {
+                    int q8c_residency = 0;
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&q8c_residency, gdn_fused2<3>, NT, SMEM3_FLOATS * sizeof(float)));
+                    d.q8c = ggml_cuda_occamy_allows(device, GGML_CUDA_OCCAMY_F_GDN_Q8, "GGML_CUDA_OCCAMY_GDN_T2_Q8C") &&
+                            per_smt == 3 && q8c_residency == per_smt && d.gridT2 == per_smt * nsm;
+                    std::fprintf(stderr, "N82C_ADMISSION original_blocks=%d candidate_blocks=%d grid=%d admitted=%d\n",
+                                 per_smt, q8c_residency, d.gridT2, int(d.q8c));
+                }
+                if (t2q4()) {   // Q4-T2: the G=1 verify kernel gets its own co-residency-checked grid
+                    int per_smt_q4 = 0;
+                    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_smt_q4, gdn_fused2<1, 1>, NT, SMEM3_FLOATS * sizeof(float)));
+                    d.gridT2_q4 = std::min(per_smt_q4 * nsm, d.grid_rp);
+                    if (d.gridT2_q4 * NW * N2R < H) { d.gridT2_q4 = 0; }
+                    fprintf(stderr, "occamy-gdn: q4 t2 variant %d blocks/SM -> grid %d\n", per_smt_q4, d.gridT2_q4);
+                }
+                if ((d.gridT2 > 0 || d.gridT2_q4 > 0) && d.scratch2 == nullptr) {
+                    CUDA_CHECK(cudaMalloc((void **)&d.scratch2, sizeof(Scratch)));
+                    CUDA_CHECK(cudaMemset(d.scratch2, 0, sizeof(Scratch)));
+                }
+                fprintf(stderr, "occamy-gdn: t2 variant %d blocks/SM -> grid %d (smem %zu B dyn)\n", per_smt, d.gridT2, SMEM3_FLOATS * sizeof(float));
+            }
+            if (t4q4()) {   // GDN-T4: own co-residency-checked grids; phase C holds at most N2R rows per warp (token pairs)
+                int per3 = 0, per4 = 0;
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per3, gdn_fusedT<3>, NT, SMEM3_FLOATS * sizeof(float)));
+                CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per4, gdn_fusedT<4>, NT, SMEM3_FLOATS * sizeof(float)));
+                d.gridT4_q4[0] = std::min(per3 * nsm, d.grid_rp);
+                d.gridT4_q4[1] = std::min(per4 * nsm, d.grid_rp);
+                for (int & g : d.gridT4_q4) { if (g * NW * N2R < H) { g = 0; } }
+                if (d.gridT4_q4[0] > 0 || d.gridT4_q4[1] > 0) {
+                    if (d.scratch2 == nullptr) {
+                        CUDA_CHECK(cudaMalloc((void **)&d.scratch2, sizeof(Scratch)));
+                        CUDA_CHECK(cudaMemset(d.scratch2, 0, sizeof(Scratch)));
+                    }
+                    for (Scratch *& sp : d.scratchT) {
+                        CUDA_CHECK(cudaMalloc((void **)&sp, sizeof(Scratch)));
+                        CUDA_CHECK(cudaMemset(sp, 0, sizeof(Scratch)));
+                    }
+                }
+                fprintf(stderr, "occamy-gdn: q4 t4 variants %d/%d blocks/SM -> grid %d/%d (3/4 tokens)\n", per3, per4, d.gridT4_q4[0], d.gridT4_q4[1]);
             }
         }
         // GDN3 card A (measurement only): GGML_CUDA_OCCAMY_GDN_GRID=N caps the grid at N (fewer co-resident blocks stay safe)
@@ -873,38 +1612,51 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     const bool q4w = norm->op == GGML_OP_MUL_MAT && gdn_q4() && is_q4_mat(norm->src[0], H, NQKV + DI);
     if (norm->op != GGML_OP_RMS_NORM && !q4w) { return false; }
     const ggml_tensor * h = q4w ? norm->src[1] : norm->src[0];
-    const int ns=(int)ggml_nrows(h);
-    if (q4w && (ns < 1 || ns > QMAXS)) { return false; }   // Q4-N8: 1..4 decode sequences (ns >= 2 -> per-row split launch)
+    const int rows=(int)ggml_nrows(h);
+    // Q4-N8: 1..4 decode sequences (ns >= 2 -> per-row split launch); Q4-T2: 2 rows of one sequence (MTP1 verify)
+    if (q4w && (rows < 1 || rows > QMAXS)) { return false; }
     if (gdn_q4() && g_debug) {   // Q4-O1 diagnostic: why the Qwen4 window start is rejected (once per distinct shape/op)
         static std::set<std::string> seen;
         char b[256];
-        snprintf(b, sizeof b, "occamy-gdn-q4: norm %s h=%s op=%s type=%d ne=[%lld,%lld,%lld,%lld] contig=%d ns=%d",
+        snprintf(b, sizeof b, "occamy-gdn-q4: norm %s h=%s op=%s type=%d ne=[%lld,%lld,%lld,%lld] contig=%d rows=%d",
                  norm->name, h->name, ggml_op_desc(h), (int) h->type, (long long) h->ne[0], (long long) h->ne[1],
-                 (long long) h->ne[2], (long long) h->ne[3], (int) ggml_is_contiguous(h), ns);
-        std::string key = std::string(ggml_op_desc(h)) + std::to_string(h->ne[0]) + "/" + std::to_string(h->ne[1]) + "/" + std::to_string(ns);
+                 (long long) h->ne[2], (long long) h->ne[3], (int) ggml_is_contiguous(h), rows);
+        std::string key = std::string(ggml_op_desc(h)) + std::to_string(h->ne[0]) + "/" + std::to_string(h->ne[1]) + "/" + std::to_string(rows);
         if (seen.insert(key).second) { fprintf(stderr, "%s\n", b); }
     }
     if (h->type != GGML_TYPE_F32 || h->ne[0] != H || !ggml_is_contiguous(h)) { return false; }
-    if (ns!=1 && !q4w && !(ns==2 && env_flag("GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_info().devices[ctx.device].cc==520 && ggml_cuda_gdn_direct_pair_supported())) { return false; }
-    m.n_seqs=ns;
+    if (!q4w && rows != 1 && rows != 2) { return false; }
 
     // window end: first ADD after i that takes h directly (the attention residual add)
     constexpr int MAXW = 192;
     int end = -1;
     bool has_gdn = false;
+    const ggml_tensor * gdn_node = nullptr;
     const int lim = std::min(cgraph->n_nodes, i + MAXW);
     for (int j = i + 1; j < lim; ++j) {
         const ggml_tensor * t = cgraph->nodes[j];
-        if (t->op == GGML_OP_GATED_DELTA_NET) { has_gdn = true; }
+        if (t->op == GGML_OP_GATED_DELTA_NET) { has_gdn = true; if (!gdn_node) { gdn_node = t; } }
         if (!q4w && t->op == GGML_OP_ADD && (t->src[0] == h || t->src[1] == h)) { end = j; break; }
         if (q4w && t->op == GGML_OP_MUL_MAT && is_q4_mat(t->src[0], DI, H)) { end = j; break; }   // ssm_out: HC combine stays outside
     }
     if (!has_gdn) { return false; }   // not a GDN layer: stay silent, the MoE matcher owns those windows
+    if (!ggml_cuda_occamy_allows(ctx.device, GGML_CUDA_OCCAMY_F_GDN, q4w ? "GGML_CUDA_OCCAMY_GDN_Q4" : "GGML_CUDA_OCCAMY_GDN")) { return false; }
+    // GDN2: two rows of one sequence (MTP1 verify, gdn K = 2) when GGML_CUDA_OCCAMY_GDN_T2=1; else two rows = two sequences.
+    // Q4-T2: the same for the Qwen4 window (G=1 kernel), GGML_CUDA_OCCAMY_GDN_Q4_T2=0 opts out of it alone.
+    int nt = 1;
+    if (rows == 2 && (q4w ? t2q4() : t2gdn()) && ggml_get_op_params_i32(gdn_node, 0) == 2 && gdn_node->src[2]->ne[2] == 2 && gdn_node->src[2]->ne[3] == 1) { nt = 2; }
+    // GDN-T4: 3 or 4 rows of one sequence (verify of 2-3 drafts, gdn K = rows), Qwen4 window only
+    if ((rows == 3 || rows == 4) && q4w && t4q4() && ggml_get_op_params_i32(gdn_node, 0) == rows && gdn_node->src[2]->ne[2] == rows && gdn_node->src[2]->ne[3] == 1) { nt = rows; }
+    const int ns = rows / nt;
+    // two sequences of a non-Qwen4 window: direct GDN state pair (the Qwen4 window runs them as the split launch)
+    if (!q4w && ns!=1 && !(ns==2 && env_flag("GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_occamy_allows(ctx.device, GGML_CUDA_OCCAMY_F_STATE_DIRECT, "GGML_CUDA_OCCAMY_GDN_STATE_DIRECT") && ggml_cuda_gdn_direct_pair_supported())) { return false; }
+    m.n_seqs=ns; m.nt=nt;
     static std::set<std::string> dumped;
     int cur = i;
     auto rej = [&](const char * why) {
         g_rejected_gdn++;
         reject(why);
+        if (!g_debug) { ggml_cuda_occamy_log_reject("occamy-gdn", ctx.device, why); }
         if (g_debug && dumped.insert(why).second) {
             const int e = end < 0 ? lim - 1 : end;
             fprintf(stderr, "occamy-gdn: first rejected GDN window %d..%d (%s at node %d):\n", i, e, why, cur);
@@ -982,7 +1734,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     const ggml_tensor * concat = nullptr;   // conv_input = concat(conv_state[3,8192], qkv^T[1,8192]) along dim 0
     const ggml_tensor * add_dt = nullptr, * softplus = nullptr, * mul_a = nullptr, * sigm = nullptr, * silu_z = nullptr;
     const ggml_tensor * rms_q = nullptr, * rms_k = nullptr, * rms_g = nullptr, * sc_q = nullptr, * sc_k = nullptr;
-    const ggml_tensor * mul_norm = nullptr, * mul_z = nullptr, * cpy_conv = nullptr, * cpy_ssm = nullptr;
+    const ggml_tensor * mul_norm = nullptr, * mul_z = nullptr, * cpy_conv = nullptr, * cpy_ssm = nullptr, * cpy_conv1 = nullptr;
     int n_ab = 0;
     for (int j = q4w ? -1 : 1; j < n; ++j) {
         const ggml_tensor * t = j < 0 ? pre_gr : cgraph->nodes[i + j];   // Q4-N7: j == -1 is the pre-window conv gather
@@ -992,17 +1744,17 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
         switch (t->op) {
             case GGML_OP_MUL_MAT: {
                 const ggml_tensor * w = t->src[0];
-                if (q4w && t->src[1] == h && t->ne[1] == ns && t->ne[2] == 1) {
+                if (q4w && t->src[1] == h && t->ne[1] == rows && t->ne[2] == 1) {
                     if (is_q4_mat(w, H, NQKV + DI) && !mm_qkv) { mm_qkv = mm_gate = t; m.gate_offs = ggml_row_size(w->type, H) * NQKV; }
                     else if (is_q4_mat(w, H, 2 * NVH) && n_ab == 0) { mm_ab[0] = mm_ab[1] = t; n_ab = 2; }
                     else { return rej("q4: unexpected mul_mat on h"); }
                 } else if (q4w && t->src[1] == h) { return rej("q4: mul_mat on h shape"); }
-                else if (vroot(t->src[1]) == xn && t->ne[1] == ns && t->ne[2] == 1) {
+                else if (vroot(t->src[1]) == xn && t->ne[1] == rows && t->ne[2] == 1) {
                     if (is_q4_mat(w, H, NQKV)) { mm_qkv = t; }
                     else if (is_q4_mat(w, H, DI)) { mm_gate = t; }
                     else if (is_q4_mat(w, H, NVH) && n_ab < 2) { mm_ab[n_ab++] = t; }
                     else { return rej("unexpected mul_mat on xn"); }
-                } else if (is_q4_mat(w, DI, H) && t->ne[1] == 1 && t->ne[2] == ns) { mm_out = t; }
+                } else if (is_q4_mat(w, DI, H) && t->ne[1] == nt && t->ne[2] == ns) { mm_out = t; }
                 else { return rej("unexpected mul_mat"); }
             } break;
             case GGML_OP_GET_ROWS: {
@@ -1016,7 +1768,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
                 else { return rej("get_rows shape"); }
             } break;
             case GGML_OP_CONCAT: {
-                if (concat || !gr_conv || vroot(t->src[0]) != gr_conv || !mm_qkv || vroot(t->src[1]) != mm_qkv || t->ne[0] != 4 || t->ne[1] != NQKV ||
+                if (concat || !gr_conv || vroot(t->src[0]) != gr_conv || !mm_qkv || vroot(t->src[1]) != mm_qkv || t->ne[0] != 3 + nt || t->ne[1] != NQKV ||
                     t->ne[2] != ns || t->ne[3] != 1 || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
                     return rej("concat not concat(conv_state, qkv^T)");
                 }
@@ -1024,7 +1776,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
             } break;
             case GGML_OP_SSM_CONV: {
                 if (t->src[2] != nullptr || !is_f32_leaf(t->src[1], 4, NQKV) || !concat || t->src[0] != concat) { return rej("ssm_conv shape"); }
-                if (t->ne[0] != NQKV || t->ne[1] != 1 || t->ne[2] != ns) { return rej("ssm_conv output shape"); }
+                if (t->ne[0] != NQKV || t->ne[1] != nt || t->ne[2] != ns) { return rej("ssm_conv output shape"); }
                 conv = t; m.conv_w = t->src[1];
             } break;
             case GGML_OP_UNARY: {
@@ -1056,11 +1808,11 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
             case GGML_OP_RMS_NORM: {
                 float eps = 0.f; memcpy(&eps, t->op_params, sizeof(float));
                 const ggml_tensor * src = t->src[0];
-                if (silu_conv && vroot(src) == silu_conv && src->ne[0] == SD && src->ne[1] == NKH && src->ne[2] == 1 && src->ne[3] == ns) {
+                if (silu_conv && vroot(src) == silu_conv && src->ne[0] == SD && src->ne[1] == NKH && src->ne[2] == nt && src->ne[3] == ns) {
                     if (src->view_offs == 0) { rms_q = t; m.eps_l2 = eps; }
                     else if (src->view_offs == (size_t) H * 4) { rms_k = t; if (eps != m.eps_l2) { return rej("q/k l2 eps differ"); } }
                     else { return rej("l2 rms_norm view offset"); }
-                } else if (gdn && vroot(src) == gdn && src->view_offs == 0 && src->ne[0] == SD && src->ne[1] == NVH && src->ne[2] == 1 && src->ne[3] == ns) {
+                } else if (gdn && vroot(src) == gdn && src->view_offs == 0 && src->ne[0] == SD && src->ne[1] == NVH && src->ne[2] == nt && src->ne[3] == ns) {
                     rms_g = t; m.eps_gated = eps;
                 } else { return rej("unexpected rms_norm"); }
             } break;
@@ -1080,12 +1832,12 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
                 else { return rej("unexpected scale"); }
             } break;
             case GGML_OP_GATED_DELTA_NET: {
-                if (ggml_get_op_params_i32(t, 0) != 1) { return rej("gdn K != 1"); }
+                if (ggml_get_op_params_i32(t, 0) != nt) { return rej("gdn K != tokens per sequence"); }
                 const ggml_tensor * q = t->src[0], * k = t->src[1], * v = t->src[2], * g = t->src[3], * b = t->src[4], * st = t->src[5];
                 if (!sc_q || !sc_k || !silu_conv || !mul_a || !sigm || !gr_ssm) { return rej("gdn inputs appear before their producers"); }
                 if (vroot(q) != sc_q || vroot(k) != sc_k || vroot(v) != silu_conv || v->view_offs != (size_t) 2 * H * 4 ||
                     vroot(g) != mul_a || vroot(b) != sigm || vroot(st) != gr_ssm) { return rej("gdn wiring"); }
-                if (v->ne[0] != SD || v->ne[1] != NVH || v->ne[2] != 1 || v->ne[3] != ns || q->ne[1] != NKH || g->ne[0] != 1 ||
+                if (v->ne[0] != SD || v->ne[1] != NVH || v->ne[2] != nt || v->ne[3] != ns || q->ne[1] != NKH || g->ne[0] != 1 ||
                     st->ne[0] != SD || st->ne[1] != SD || st->ne[2] != NVH || st->ne[3] != ns) { return rej("gdn shapes"); }
                 gdn = t;
             } break;
@@ -1094,6 +1846,32 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
                 const ggml_tensor * src = t->src[0];
                 // Q4-N7: Qwen4 stores the conv tail as cpy(cont(view(concat))) (build_conv_state_at); look through the CONT
                 if (q4w && src->op == GGML_OP_CONT && src->src[0] && ggml_are_same_shape(src, src->src[0])) { src = src->src[0]; }
+                if (nt >= 3) {   // GDN-T4: conv row after token j (offset j, j = 1..nt); one nt-plane state copy (plane nt-j = after token j)
+                    const bool conv_dst = gr_conv && vroot(t) == vroot(gr_conv->src[0]) && ggml_nelements(t) == CONV_N && ggml_is_contiguous(t) && t->type == GGML_TYPE_F32;
+                    const int j = (int) (src->view_offs / 4);
+                    if (concat && conv_dst && vroot(src) == concat && src->ne[0] == 3 && src->ne[1] == NQKV && src->ne[2] == 1 && src->view_offs % 4 == 0 &&
+                        j >= 1 && j <= nt && !m.conv_tok[j - 1]) {
+                        m.conv_tok[j - 1] = (float *) t->data;
+                        if (j == nt) { cpy_conv = t; m.conv_out = (float *) t->data; }
+                    } else if (gdn && vroot(src) == gdn && src->view_offs == (size_t) SD * NVH * nt * 4 && ggml_nelements(src) == (int64_t) SSM_N * nt && ggml_is_contiguous(src) &&
+                               gr_ssm && vroot(t) == vroot(gr_ssm->src[0]) && t->type == GGML_TYPE_F32 && t->ne[0] == SSM_N && t->ne[1] == 1 && t->ne[2] == nt &&
+                               t->ne[3] == 1 && t->nb[0] == 4 && !cpy_ssm) {
+                        cpy_ssm = t; m.state_out = (float *) t->data;
+                        for (int q = 1; q <= nt; ++q) { m.state_tok[q - 1] = (float *) ((char *) t->data + (size_t) (nt - q) * t->nb[2]); }
+                    } else { return rej("unexpected cpy (t4)"); }
+                } else
+                if (nt == 2) {   // GDN2: conv rows after token 1 (offset 1) / after token 2 (offset 2); one 2-plane state copy
+                    const bool conv_dst = gr_conv && vroot(t) == vroot(gr_conv->src[0]) && ggml_nelements(t) == CONV_N && ggml_is_contiguous(t) && t->type == GGML_TYPE_F32;
+                    if (concat && conv_dst && vroot(src) == concat && src->ne[0] == 3 && src->ne[1] == NQKV && src->ne[2] == 1 && src->view_offs == 4 && !cpy_conv1) {
+                        cpy_conv1 = t; m.conv_out1 = (float *) t->data;
+                    } else if (concat && conv_dst && vroot(src) == concat && src->ne[0] == 3 && src->ne[1] == NQKV && src->ne[2] == 1 && src->view_offs == 8 && !cpy_conv) {
+                        cpy_conv = t; m.conv_out = (float *) t->data;
+                    } else if (gdn && vroot(src) == gdn && src->view_offs == (size_t) SD * NVH * 2 * 4 && ggml_nelements(src) == SSM_N * 2 && ggml_is_contiguous(src) &&
+                               gr_ssm && vroot(t) == vroot(gr_ssm->src[0]) && t->type == GGML_TYPE_F32 && t->ne[0] == SSM_N && t->ne[1] == 1 && t->ne[2] == 2 &&
+                               t->ne[3] == 1 && t->nb[0] == 4 && !cpy_ssm) {
+                        cpy_ssm = t; m.state_out = (float *) t->data; m.state_out1 = (float *) ((char *) t->data + t->nb[2]);
+                    } else { return rej("unexpected cpy (t2)"); }
+                } else
                 if (concat && vroot(src) == concat && src->view_offs == 4 && src->ne[0] == 3 && src->ne[1] == NQKV && src->ne[2] == ns &&
                     gr_conv && vroot(t) == vroot(gr_conv->src[0]) && ggml_nelements(t) == CONV_N*ns && ggml_is_contiguous(t) && t->type == GGML_TYPE_F32) {
                     cpy_conv = t; m.conv_out = (float *) t->data;
@@ -1117,7 +1895,21 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     ggml_tensor * out = cgraph->nodes[end];
     if (q4w) { if (out != mm_out) { return rej("q4: window end is not ssm_out"); } m.q4 = 1; m.norm_w = m.ssm_norm; /* unused by G=1 */ }
     else if (!((vroot(out->src[0]) == mm_out && out->src[1] == h) || (vroot(out->src[1]) == mm_out && out->src[0] == h))) { return rej("residual add wiring"); }
-    if (out->type != GGML_TYPE_F32 || out->ne[0] != H || ggml_nrows(out) != ns || !ggml_is_contiguous(out)) { return rej("output shape"); }
+    if (out->type != GGML_TYPE_F32 || out->ne[0] != H || ggml_nrows(out) != rows || !ggml_is_contiguous(out)) { return rej("output shape"); }
+    if (nt == 2) {   // GDN2: every output plane is a whole row of its state buffer (no partial overlap with the source row)
+        if (!cpy_conv1 || ((uintptr_t) m.conv_out1 & 15) || ((uintptr_t) m.state_out1 & 15)) { return rej("t2 snapshot outputs"); }
+        const ptrdiff_t c0 = m.conv_out - m.conv_base, c1 = m.conv_out1 - m.conv_base, s0 = m.state_out - m.ssm_base, s1 = m.state_out1 - m.ssm_base;
+        if (c0 < 0 || c1 < 0 || s0 < 0 || s1 < 0 || c0 % (ptrdiff_t) m.conv_stride || c1 % (ptrdiff_t) m.conv_stride ||
+            s0 % (ptrdiff_t) m.ssm_stride || s1 % (ptrdiff_t) m.ssm_stride || c0 == c1 || s0 == s1) { return rej("t2 snapshot rows not row-aligned"); }
+    }
+    if (nt >= 3) {   // GDN-T4: every plane is a whole, distinct, 16-byte aligned row of its state buffer
+        for (int j = 0; j < nt; ++j) {
+            if (!m.conv_tok[j] || !m.state_tok[j] || ((uintptr_t) m.conv_tok[j] & 15) || ((uintptr_t) m.state_tok[j] & 15)) { return rej("t4 snapshot outputs"); }
+            const ptrdiff_t c = m.conv_tok[j] - m.conv_base, s = m.state_tok[j] - m.ssm_base;
+            if (c < 0 || s < 0 || c % (ptrdiff_t) m.conv_stride || s % (ptrdiff_t) m.ssm_stride) { return rej("t4 snapshot rows not row-aligned"); }
+            for (int q = 0; q < j; ++q) { if (m.conv_tok[q] == m.conv_tok[j] || m.state_tok[q] == m.state_tok[j]) { return rej("t4 snapshot rows not distinct"); } }
+        }
+    }
     if (m.conv_stride < CONV_N || m.ssm_stride < SSM_N || ((uintptr_t) m.conv_base & 15) || ((uintptr_t) m.ssm_base & 15) ||
         ((uintptr_t) m.conv_out & 15) || ((uintptr_t) m.state_out & 15)) { return rej("state layout/alignment"); }
 
@@ -1153,7 +1945,11 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
     }
     DevState & d = dev_state(ctx.device);
     if (d.grid <= 0) { return rej("occupancy 0"); }
-    if (q4w && d.grid_q4 <= 0) { return rej("q4: occupancy 0"); }
+    if (q4w && nt == 1 && d.grid_q4 <= 0) { return rej("q4: occupancy 0"); }
+    if (q4w && nt == 2 && (d.gridT2_q4 <= 0 || d.scratch2 == nullptr)) { return rej("q4: t2 occupancy 0"); }
+    if (nt >= 3 && (d.gridT4_q4[nt - 3] <= 0 || d.scratch2 == nullptr || d.scratchT[1] == nullptr)) { return rej("q4: t4 occupancy 0"); }
+    if (nt >= 3 && g_debug) { static bool once[2] = {}; if (!once[nt - 3]) { fprintf(stderr, "occamy-gdn: matched GDN-T4 (verify, %d tokens) window (Qwen4)\n", nt); once[nt - 3] = true; } }
+    if(nt==2 && g_debug) { static bool once=false;if(!once){fprintf(stderr,"occamy-gdn: matched GDN2 (MTP1 verify, 2 tokens) window%s\n", q4w ? " (Qwen4)" : "");once=true;} }
     if(!q4w && ns==2 && g_debug) { static bool once=false;if(!once){fprintf(stderr,"occamy-state-direct: matched two-sequence window, n_rs=2\n");once=true;} }
     g_engaged++;
     if (q4w && g_debug) {   // Q4-N7: one line per distinct fused window (graph size, start node) -> fire count per graph
@@ -1167,6 +1963,7 @@ bool ggml_cuda_occamy_gdn_match_window(ggml_backend_cuda_context & ctx, const gg
         fprintf(stderr, "occamy-gdn: fused GDN window %d..%d (%d nodes) %s -> %s; engaged %ld, GDN windows rejected %ld\n",
                 i, end, n, norm->name, out->name, g_engaged, g_rejected_gdn);
     }
+    if (nt == 1) { ggml_cuda_occamy_log_engaged(q4w ? "fused GDN_Q4 window" : "fused GDN window", ctx.device); }   // T2: logged at launch
     return true;
 }
 
@@ -1234,7 +2031,7 @@ static uint64_t g_graph_gen = 1;
 void ggml_cuda_occamy_gdn_graph_begin() { ++g_graph_gen; }
 
 // D1b/D1BF: two-sequence Qwen3.6 window. Q4-N8: also the Qwen4 (m.q4) window with 2..QMAXS sequences: rows are taken in
-// pairs by gdn_fused2<1> (one weight read per pair) when its grid is available, an odd last row (or every row without it)
+// pairs by gdn_fused2<0, 1> (one weight read per pair) when its grid is available, an odd last row (or every row without it)
 // by the single-sequence G=1 launch. Per sequence the arithmetic is that of the n=1 G=1 kernel (same expressions/order).
 bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override) {
     const int ns = m.n_seqs;
@@ -1287,13 +2084,186 @@ bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cud
             else      { gdn_launch_impl(ctx, m, out_override, &ov); }
         }
         if (pair) {
-            if (m.q4) { gdn_fused2<1><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
-            else      { gdn_fused2<0><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
+            if (m.q4) { gdn_fused2<0, 1><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
+            else      { gdn_fused2<0, 0><<<g2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP); }
             CUDA_CHECK(cudaGetLastError());
             if (g_debug && (++g_launch_n2 == 1 || g_launch_n2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: n2gdn launches %ld\n", g_launch_n2); }
         }
     }
     if (g_debug) { static long n_s = 0; ++n_s; if ((n_s & (n_s - 1)) == 0) { fprintf(stderr, "occamy-gdn: N2SPLIT windows %ld (ns %d q4 %d)\n", n_s, ns, m.q4); } }
+    return true;
+}
+
+// Optional single-q2 measurement, covering exactly the handler's native launch.
+struct N82Events {
+    int count = 0, device = -1, grid = 0;
+    cudaStream_t stream = nullptr;
+    cudaEvent_t begin[30], end[30];
+    std::string names[30];
+    bool candidate = false;
+};
+static thread_local N82Events n82_events;
+static void n82_before(int device, cudaStream_t st, const char * name, int grid, bool candidate) {
+    auto & e = n82_events;
+    GGML_ASSERT(e.count < 30 && grid > 0);
+    if (e.count == 0) {
+        e.grid = grid;
+        cudaStreamCaptureStatus capture;
+        CUDA_CHECK(cudaStreamIsCapturing(st, &capture));
+        GGML_ASSERT(capture == cudaStreamCaptureStatusNone);
+        e.stream = st; e.device = device; e.candidate = candidate;
+        for (int i = 0; i < 30; ++i) {
+            CUDA_CHECK(cudaEventCreate(&e.begin[i]));
+            CUDA_CHECK(cudaEventCreate(&e.end[i]));
+        }
+    }
+    GGML_ASSERT(e.stream == st && e.device == device && e.candidate == candidate && e.grid == grid);
+    e.names[e.count] = name;
+    CUDA_CHECK(cudaEventRecord(e.begin[e.count], st));
+}
+static void n82_after(cudaStream_t st) {
+    auto & e = n82_events;
+    CUDA_CHECK(cudaGetLastError());
+    CUDA_CHECK(cudaEventRecord(e.end[e.count], st));
+    if (++e.count == 30) {
+        CUDA_CHECK(cudaEventSynchronize(e.end[29]));
+        for (int i = 0; i < 30; ++i) {
+            float ms;
+            CUDA_CHECK(cudaEventElapsedTime(&ms, e.begin[i], e.end[i]));
+            std::fprintf(stderr, "N82_EVENT specialization=%d grid=%d slot=%d tensor=%s us=%.6f\n",
+                         e.candidate ? 2 : 1, e.grid, i, e.names[i].c_str(), ms*1000.f);
+            CUDA_CHECK(cudaEventDestroy(e.begin[i]));
+            CUDA_CHECK(cudaEventDestroy(e.end[i]));
+        }
+    }
+}
+
+// GDN2: MTP1 verify window (one sequence, two tokens) as one gdn_fused2<1> launch. p[0] = token 1 -> snapshot plane 1
+// (conv_out1/state_out1), p[1] = token 2 -> plane 0 (conv_out/state_out); both read the s_copy source row.
+static std::atomic<unsigned long long> c_gdn_q8c_calls{0};
+static std::atomic<unsigned long long> c_gdn_q8a_calls{0};
+static std::atomic<unsigned long long> c_gdn_fp_calls{0};
+static std::atomic<unsigned long long> c_gdn_q4_calls{0};
+struct R3EngagedGdnAtExit {
+    ~R3EngagedGdnAtExit() {
+        const unsigned long long c = c_gdn_q8c_calls.load(std::memory_order_relaxed);
+        const unsigned long long a = c_gdn_q8a_calls.load(std::memory_order_relaxed);
+        const unsigned long long f = c_gdn_fp_calls.load(std::memory_order_relaxed);
+        const unsigned long long q = c_gdn_q4_calls.load(std::memory_order_relaxed);
+        if (c > 0 || a > 0 || f > 0) {
+            fprintf(stderr, "r3_engaged_gdn: q8c=%llu q8a=%llu fp32=%llu\n", c, a, f);
+        }
+        if (q > 0) {
+            fprintf(stderr, "r3_engaged_gdn_q4: t2=%llu\n", q);
+        }
+    }
+};
+static R3EngagedGdnAtExit g_r3_gdn_atexit;
+static std::atomic<unsigned long long> c_gdn_t4_calls[2];
+struct T4EngagedGdnAtExit {
+    ~T4EngagedGdnAtExit() {
+        const unsigned long long a = c_gdn_t4_calls[0].load(std::memory_order_relaxed), b = c_gdn_t4_calls[1].load(std::memory_order_relaxed);
+        if (a > 0 || b > 0) { fprintf(stderr, "q4_engaged_gdn_t4: t3=%llu t4=%llu\n", a, b); }
+    }
+};
+static T4EngagedGdnAtExit g_t4_gdn_atexit;
+
+// Q4-T2: the Qwen4 window (m.q4) takes gdn_fused2<1, 1> (G=1: no attn_norm, sigmoid gate, out = ssm_out without residual)
+// on its own grid; the Q8A/Q8C variants are G=0 only.
+bool ggml_cuda_occamy_gdn_t2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m) {
+    if (m.nt != 2 || m.n_seqs != 1 || !m.conv_out1 || !m.state_out1) { return false; }
+    DevState & d = dev_state(ctx.device);
+    const int grid = m.q4 ? d.gridT2_q4 : d.gridT2;
+    if (grid <= 0 || d.scratch2 == nullptr) { return false; }
+    cudaStream_t st = ctx.stream();
+    const uint8_t * pk = rp_lookup(ctx.device, m.wout, st);
+    if (!pk) { return false; }
+    if (m.zero_conv) { CUDA_CHECK(cudaMemsetAsync(m.zero_conv, 0, CONV_N * sizeof(float), st)); }
+    if (m.zero_ssm)  { CUDA_CHECK(cudaMemsetAsync(m.zero_ssm,  0, SSM_N  * sizeof(float), st)); }
+    const int32_t * sc = (const int32_t *) m.s_copy->data;
+    const gdn_row_ov ov0 = { 0, sc, m.conv_base, m.ssm_base, m.conv_out1, m.state_out1 };
+    const gdn_row_ov ov1 = { 1, sc, m.conv_base, m.ssm_base, m.conv_out,  m.state_out  };
+    Params2 PP;
+    PP.p[0] = fill_params(m, nullptr, &ov0, d.scratch);  PP.p[0].L.out = pk;
+    PP.p[1] = fill_params(m, nullptr, &ov1, d.scratch2); PP.p[1].L.out = pk;
+    if (m.q4) {
+        gdn_fused2<1, 1><<<grid, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        CUDA_CHECK(cudaGetLastError());
+        c_gdn_q4_calls.fetch_add(1, std::memory_order_relaxed);
+        ggml_cuda_occamy_log_engaged("fused GDN_Q4 T2 verify window (gdn_fused2<1,1>)", ctx.device);
+        if (g_debug && (++g_launch_t2 == 1 || g_launch_t2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: t2 launches %ld (q4)\n", g_launch_t2); }
+        return true;
+    }
+    static const bool events = env_flag("GGML_CUDA_OCCAMY_GDN_T2_Q8A_EVENTS");
+    if (events) n82_before(ctx.device, st, m.wqkv->name, d.gridT2, d.q8a || d.q8c);
+    if (d.q8c) {
+        gdn_fused2<3><<<d.gridT2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        c_gdn_q8c_calls.fetch_add(1, std::memory_order_relaxed);
+    } else if (d.q8a) {
+        gdn_fused2<2><<<d.gridT2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        c_gdn_q8a_calls.fetch_add(1, std::memory_order_relaxed);
+    } else {
+        gdn_fused2<1><<<d.gridT2, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        c_gdn_fp_calls.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (events) n82_after(st);
+    CUDA_CHECK(cudaGetLastError());
+    ggml_cuda_occamy_log_engaged(d.q8c ? "fused GDN T2 verify window (Q8C)" : d.q8a ? "fused GDN T2 verify window (Q8A)" : "fused GDN T2 verify window", ctx.device);
+    if (g_debug && (++g_launch_t2 == 1 || g_launch_t2 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: t2 launches %ld\n", g_launch_t2); }
+    return true;
+}
+
+// GDN-T4: Qwen4 verify window with 3/4 tokens of one sequence as one gdn_fusedT launch. p[k] = token k+1 -> h/out row k,
+// snapshot plane of the state after token k+1 (conv_tok/state_tok[k]); all read the s_copy source row.
+bool ggml_cuda_occamy_gdn_t4(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override) {
+    if (!m.q4 || m.nt < 3 || m.nt > 4 || m.n_seqs != 1) { return false; }
+    for (int j = 0; j < m.nt; ++j) { if (!m.conv_tok[j] || !m.state_tok[j]) { return false; } }
+    DevState & d = dev_state(ctx.device);
+    const int grid = d.gridT4_q4[m.nt - 3];
+    if (grid <= 0 || d.scratch2 == nullptr || d.scratchT[1] == nullptr) { return false; }
+    cudaStream_t st = ctx.stream();
+    const uint8_t * pk = rp_lookup(ctx.device, m.wout, st);
+    if (!pk) { return false; }
+    if (m.zero_conv) { CUDA_CHECK(cudaMemsetAsync(m.zero_conv, 0, CONV_N * sizeof(float), st)); }
+    if (m.zero_ssm)  { CUDA_CHECK(cudaMemsetAsync(m.zero_ssm,  0, SSM_N  * sizeof(float), st)); }
+    const int32_t * sc = (const int32_t *) m.s_copy->data;
+    Scratch * const scr[4] = { d.scratch, d.scratch2, d.scratchT[0], d.scratchT[1] };
+    ParamsT PP;
+    for (int k = 0; k < 4; ++k) {
+        const int j = std::min(k, m.nt - 1);   // p[3] of the 3-token kernel is unused
+        const gdn_row_ov ov = { j, sc, m.conv_base, m.ssm_base, m.conv_tok[j], m.state_tok[j] };
+        PP.p[k] = fill_params(m, out_override, &ov, scr[j]);
+        PP.p[k].L.out = pk;
+    }
+    if (m.nt == 3) {
+        gdn_fusedT<3><<<grid, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        ggml_cuda_occamy_log_engaged("fused GDN_Q4 T4 verify window, 3 tokens (gdn_fusedT<3>)", ctx.device);
+    } else {
+        gdn_fusedT<4><<<grid, NT, SMEM3_FLOATS * sizeof(float), st>>>(PP);
+        ggml_cuda_occamy_log_engaged("fused GDN_Q4 T4 verify window, 4 tokens (gdn_fusedT<4>)", ctx.device);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    c_gdn_t4_calls[m.nt - 3].fetch_add(1, std::memory_order_relaxed);
+    static long n_t4 = 0;
+    if (g_debug && (++n_t4 == 1 || n_t4 % 3000 == 0)) { fprintf(stderr, "occamy-gdn: t4 launches %ld (last %d tokens)\n", n_t4, m.nt); }
+    return true;
+}
+
+// GDN-T4 CHECK reference: the window's tokens as a chain of n=1 launches (production G=1 kernel). conv_chain/ssm_chain hold
+// nt + 1 dense rows; row 0 is the source state (filled by the caller), row j receives the state after token j.
+bool ggml_cuda_occamy_gdn_t4_ref(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out, float * conv_chain, float * ssm_chain) {
+    if (!m.q4 || m.nt < 3 || m.nt > 4 || m.n_seqs != 1) { return false; }
+    cudaStream_t st = ctx.stream();
+    static int32_t * dzero[GGML_CUDA_MAX_DEVICES] = {};
+    if (!dzero[ctx.device]) {
+        CUDA_CHECK(cudaMalloc(&dzero[ctx.device], sizeof(int32_t)));
+        CUDA_CHECK(cudaMemsetAsync(dzero[ctx.device], 0, sizeof(int32_t), st));
+    }
+    for (int j = 0; j < m.nt; ++j) {
+        const gdn_row_ov ov = { j, dzero[ctx.device], conv_chain + (size_t) j * CONV_N, ssm_chain + (size_t) j * SSM_N,
+                                conv_chain + (size_t) (j + 1) * CONV_N, ssm_chain + (size_t) (j + 1) * SSM_N };
+        gdn_launch_impl(ctx, m, out, &ov);
+    }
     return true;
 }
 

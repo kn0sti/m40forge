@@ -95,10 +95,25 @@ LLAMA_API llama_memory_breakdown llama_get_memory_breakdown(const struct llama_c
 // If masked == false, output the embeddings for all tokens in the batch regardless of batch.logits
 LLAMA_API void llama_set_embeddings_nextn(struct llama_context * ctx, bool value, bool masked);
 
+// Append outputless draft state during MTP catch-up. Unsupported batches use ordinary decode.
+// Native greedy, depth-one draft() only. Its caller discards the returned next-head seed.
+LLAMA_API void llama_mtp_enable_last_query(struct llama_context * ctx);
+LLAMA_API int32_t llama_mtp_draft_last_query(struct llama_context * ctx, struct llama_context * target, struct llama_batch_ext * batch);
+
+LLAMA_API int32_t llama_mtp_cache_catch_up(struct llama_context * ctx, struct llama_batch_ext * batch);
+
 // Select which appended NextN block the DECODER_MTP graph runs (offset past
 // the trunk: il = n_layer() + offset). Used by the speculative NextN driver to
 // chain multiple trained NextN heads. Default 0 (first head).
 LLAMA_API void llama_set_nextn_layer_offset(struct llama_context * ctx, int32_t offset);
+
+// Reduced MTP draft head, loaded with the model when LLAMA_MTP_DRAFT_VOCAB=<file> lists token ids.
+// The draft graph then scores only these tokens: logits of all other tokens read as -inf.
+// Returns false when no list is loaded (the context keeps the full head).
+LLAMA_API bool llama_set_draft_vocab(struct llama_context * ctx, bool value);
+
+// Ascending token ids of the reduced draft head, nullptr when no list is loaded
+LLAMA_API const int32_t * llama_model_draft_vocab(const struct llama_model * model, int32_t * n);
 
 // Marks the entries that a joint decision head (clef) reads, the default is 0
 // See https://github.com/ggml-org/llama.cpp/pull/29831 for details

@@ -1,5 +1,7 @@
 #pragma once
 
+#include "compact-readback.h"
+
 #include "llama.h"
 #include "llama-ext.h"
 #include "llama-cparams.h"
@@ -8,6 +10,7 @@
 #include "llama-impl.h"
 #include "llama-memory.h"
 #include "llama-moe-cache.h"
+#include "llama-mv3.h"
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
@@ -121,6 +124,7 @@ struct llama_context {
     void set_embeddings_nextn(bool value, bool masked);
     void set_embeddings_layer_inp(uint32_t lid, llama_layer_input source);
     void set_nextn_layer_offset(int32_t offset);
+    bool set_draft_vocab(bool value);
     void set_causal_attn(bool value);
     void set_warmup(bool value);
 
@@ -146,7 +150,12 @@ struct llama_context {
                        ggml_status & ret);
 
     int encode(const llama_batch_ext & batch_inp);
-    int decode(const llama_batch_ext & batch_inp);
+    int decode(const llama_batch_ext & batch_inp, bool mtp_cache_catch_up = false);
+    void enable_mtp_last_query() { mtp_last_query_allowed = true; }
+    bool has_graph_adapter() const { return cvec->active() || !loras->empty(); }
+    int decode_mtp(const llama_batch_ext & batch_inp, bool mtp_cache_catch_up, bool last_query);
+    int decode_mtp_output(const llama_batch_ext & batch_inp, bool mtp_cache_catch_up, bool last_query,
+            const occamy_compact::Mask * mask, occamy_compact::Result * compact);
 
     // compat version
     int encode(const llama_batch & batch_inp);
@@ -306,6 +315,9 @@ private:
     // decode output (2-dimensional array: [n_outputs][n_vocab])
     buffer_view<float> logits = {nullptr, 0};
 
+    // staging for logits of a reduced draft head ([n_outputs][n_sub]) before they expand to full rows
+    std::vector<float> logits_dv;
+
     // embeddings output (2-dimensional array: [n_outputs][n_embd])
     // populated only when pooling_type == LLAMA_POOLING_TYPE_NONE
     buffer_view<float> embd = {nullptr, 0};
@@ -422,8 +434,16 @@ private:
     mutable int64_t t_compute_start_us = 0;
     mutable int64_t n_queued_tokens    = 0;
 
+    mv3::Ctx mv3_;   // LLAMA_MV3_PHASE
+    mv3::Rec mv3_rec;
+    ggml_backend_t mv3_cuda_backend() const;
+
     mutable int32_t n_p_eval = 0; // number of tokens in eval calls for the prompt (with batch size > 1)
     mutable int32_t n_eval   = 0; // number of eval calls
 
     mutable int32_t n_reused = 0; // number of times the previous graph was reused
+    bool mtp_cache_only_logged = false;
+    bool mtp_full_logged = false;
+    bool mtp_last_query_allowed = false;
+    bool mtp_last_query_logged = false;
 };

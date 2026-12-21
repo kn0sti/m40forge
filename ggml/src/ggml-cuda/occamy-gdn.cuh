@@ -12,8 +12,9 @@
 struct ggml_cuda_occamy_gdn_match {
     int n_nodes = 0;
     int n_seqs = 1;
-    int q4 = 0;                              // Q4-O1: 1 = Qwen4 window (kernel G=1); set only by the (TODO) Qwen4 matcher branch
+    int q4 = 0;                              // Q4-O1: 1 = Qwen4 window (kernel G=1), set by the Qwen4 matcher branch
     size_t gate_offs = 0, alpha_offs = 0, beta_offs = 0;   // Q4-O1: byte offsets into merged qkv_gate / beta_alpha weights
+    int nt = 1;                              // GDN2 (GGML_CUDA_OCCAMY_GDN_T2=1): 2 = two-token single-sequence MTP1 verify window; GDN-T4: 3/4
     const ggml_tensor *gr_ssm=nullptr,*gdn=nullptr,*cpy_ssm=nullptr;
     const ggml_tensor * h = nullptr;         // residual stream in [2048]
     const ggml_tensor * norm_w = nullptr;    // attn_norm [2048]
@@ -28,6 +29,10 @@ struct ggml_cuda_occamy_gdn_match {
     const float * ssm_base  = nullptr; size_t ssm_stride  = 0;
     float * conv_out = nullptr;              // cpy destination of the new conv state [3, 8192]
     float * state_out = nullptr;             // cpy destination of the new SSM state [128,128,32]
+    float * conv_out1 = nullptr;             // GDN2: rollback snapshot plane 1 (state after token 1); conv_out/state_out = after token 2
+    float * state_out1 = nullptr;
+    float * conv_tok[4] = {};                // GDN-T4: plane of the state after token j+1 (conv_tok/state_tok[nt-1] = conv_out/state_out)
+    float * state_tok[4] = {};
     float * zero_conv = nullptr;             // build_rs state_zero rows (rs_zero >= 0): zeroed before the kernel reads the states
     float * zero_ssm = nullptr;
     ggml_tensor * out = nullptr;             // residual ADD output [2048]
@@ -46,3 +51,15 @@ void ggml_cuda_occamy_gdn_launch(ggml_backend_cuda_context & ctx, const ggml_cud
 // GGML_CUDA_OCCAMY_GDN_Q4=1 it needs neither N2SPLIT nor STATE_DIRECT. out_override (CHECK only) replaces the [H, ns] output.
 bool ggml_cuda_occamy_gdn_split2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override = nullptr);
 void ggml_cuda_occamy_gdn_graph_begin();
+// GDN2 (GGML_CUDA_OCCAMY_GDN_T2=1, REPACK path): two-token single-sequence verify window (m.nt == 2) as one
+// gdn_fused2<1> launch; token 2 continues from token 1's conv/recurrent state, both snapshot planes written.
+// Returns false when the kernel is unavailable (caller runs the window's nodes unfused).
+// Q4-T2: the Qwen4 window (m.q4) takes gdn_fused2<1, 1> (G=1) on its own grid; on with GDN_T2=1 and GDN_Q4 (default on),
+// GGML_CUDA_OCCAMY_GDN_Q4_T2=0 opts out. A single-token window with K=2 snapshots is not fused (stock nodes).
+bool ggml_cuda_occamy_gdn_t2(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m);
+// GDN-T4 (GGML_CUDA_OCCAMY_GDN_T4=1, REPACK path, Qwen4 window only): verify window of one sequence with 3 or 4 tokens
+// (gated_delta_net K = 3/4) as one gdn_fusedT<3|4> launch; per token the arithmetic of the n=1 G=1 kernel run as a chain.
+// Returns false when the kernel is unavailable (caller runs the window's nodes unfused). out_override (CHECK only).
+bool ggml_cuda_occamy_gdn_t4(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out_override = nullptr);
+// GDN-T4 CHECK reference: nt chained n=1 launches; conv_chain/ssm_chain row 0 = source state (caller), row j = after token j.
+bool ggml_cuda_occamy_gdn_t4_ref(ggml_backend_cuda_context & ctx, const ggml_cuda_occamy_gdn_match & m, float * out, float * conv_chain, float * ssm_chain);

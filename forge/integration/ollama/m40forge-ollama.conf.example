@@ -1,0 +1,14 @@
+# m40forge Ollama wrapper configuration (/etc/m40forge/ollama.conf). Read by forge/integration/ollama/llama-server.wrapper.
+#
+# Settings (KEY=VALUE, no spaces around =):
+#   FORGE_ROOT            checkout of m40forge (must contain forge/scripts/serve.sh)
+#   FORGE_BIN             directory with the m40forge llama-server (default: $FORGE_ROOT/build-fat/bin)
+#   FORGE_GPU_M40         optional: index or UUID of the M40 (default: found by name with nvidia-smi)
+#   FORGE_GPU_GTX1080TI   optional: index or UUID of the GTX 1080 Ti
+FORGE_ROOT=/path/to/m40forge
+FORGE_BIN=/path/to/m40forge/build-fat/bin
+
+# Models: model <profile> <GGUF or first shard, the same file as Ollama's blob> [serve.sh options] (paths without spaces)
+# serve.sh options that make sense here: --gpus auto|m40|m40+1080ti, --mtp N, --split A,B, --draft-vocab FILE
+model qwen35moe /path/to/ollama/models/blobs/sha256-0000000000000000000000000000000000000000000000000000000000000000 --gpus auto
+model qwen4exp  /path/to/models/qwen4/Qwen4-35B-A3B-Q4_0-00001-of-00002.gguf --gpus auto --draft-vocab /path/to/models/qwen4/draft_vocab_latin.txt

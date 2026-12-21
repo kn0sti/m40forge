@@ -2866,6 +2866,9 @@ struct llama_sampler_penalties : public llama_sampler_backend {
     const float   penalty_freq;
     const float   penalty_present;
 
+    // LLAMA_COMPACT_PENALTIES: visit only the penalized tokens while the candidates keep idx == id
+    bool direct = true;
+
     ring_buffer<llama_token> prev;
 
     // a frequency map to count token occurrences
@@ -2960,26 +2963,43 @@ static void llama_sampler_penalties_apply(struct llama_sampler * smpl, llama_tok
         return;
     }
 
-    // Apply frequency and presence penalties to the cur_p
-    for (size_t i = 0; i < cur_p->size; ++i) {
-        const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
-        if (token_iter == ctx->token_count.end()) {
-            continue;
-        }
-
-        const int count = token_iter->second;
-
+    const auto apply = [ctx](llama_token_data & cur, int count) {
         assert(count > 0 && count <= ctx->penalty_last_n);
 
         // The academic publication that described this technique actually just only divided, but that would cause tokens with negative logits to become more likely, which is obviously wrong.
         // This is common fix for this problem, which is to multiply by the penalty instead of dividing.
-        if (cur_p->data[i].logit <= 0) {
-            cur_p->data[i].logit *= ctx->penalty_repeat;
+        if (cur.logit <= 0) {
+            cur.logit *= ctx->penalty_repeat;
         } else {
-            cur_p->data[i].logit /= ctx->penalty_repeat;
+            cur.logit /= ctx->penalty_repeat;
         }
 
-        cur_p->data[i].logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+        cur.logit -= float(count) * ctx->penalty_freq + float(count > 0) * ctx->penalty_present;
+    };
+
+    // same idx == id shortcut as the logit-bias sampler: token ids in cur_p are unique
+    bool direct = ctx->direct;
+    for (const auto & [token, count] : ctx->token_count) {
+        if (!direct) {
+            break;
+        }
+        direct = token >= 0 && (size_t) token < cur_p->size && cur_p->data[token].id == token;
+    }
+
+    if (direct) {
+        for (const auto & [token, count] : ctx->token_count) {
+            apply(cur_p->data[token], count);
+        }
+    } else {
+        // Apply frequency and presence penalties to the cur_p
+        for (size_t i = 0; i < cur_p->size; ++i) {
+            const auto token_iter = ctx->token_count.find(cur_p->data[i].id);
+            if (token_iter == ctx->token_count.end()) {
+                continue;
+            }
+
+            apply(cur_p->data[i], token_iter->second);
+        }
     }
 
     cur_p->sorted = false;
@@ -3006,6 +3026,7 @@ static struct llama_sampler * llama_sampler_penalties_clone(const struct llama_s
 
         result_ctx->prev        = ctx->prev;
         result_ctx->token_count = ctx->token_count;
+        result_ctx->direct      = ctx->direct;
     }
 
     return result;
@@ -3219,14 +3240,19 @@ struct llama_sampler * llama_sampler_init_penalties(
         return llama_sampler_init_empty("?penalties");
     }
 
-    return llama_sampler_init(
-        /* .iface = */ &llama_sampler_penalties_i,
-        /* .ctx   = */ new llama_sampler_penalties(
+    auto * ctx = new llama_sampler_penalties(
             n_vocab,
             penalty_last_n,
             penalty_repeat,
             penalty_freq,
-            penalty_present)
+            penalty_present);
+
+    const char * compact = getenv("LLAMA_COMPACT_PENALTIES");
+    ctx->direct = compact == nullptr || strcmp(compact, "0") != 0;
+
+    return llama_sampler_init(
+        /* .iface = */ &llama_sampler_penalties_i,
+        /* .ctx   = */ ctx
     );
 }
 
@@ -4388,4 +4414,20 @@ void llama_perf_sampler_reset(struct llama_sampler * chain) {
 
     ctx->t_sample_us = 0;
     ctx->n_sample    = 0;
+}
+
+bool llama_sampler_backend_maps_ids(const llama_sampler * smpl) {
+    if (smpl->iface == &llama_sampler_chain_i) {
+        const auto * chain = (const llama_sampler_chain *) smpl->ctx;
+        for (const auto & entry : chain->samplers) {
+            if (!entry.is_backend) {
+                break;
+            }
+            if (!llama_sampler_backend_maps_ids(entry.ptr)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    return smpl->iface == &llama_sampler_top_k_i || smpl->iface == &llama_sampler_greedy_i || smpl->iface == &llama_sampler_dist_i;
 }

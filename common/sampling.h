@@ -67,6 +67,11 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 //
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
 
+// candidate path of common_sampler_sample (env LLAMA_COMPACT_PENALTIES, default on, 0 = off):
+// runs the chain only on the top_k + P largest raw logits, P = bound on the tokens that penalties and logit biases can lower
+// returns LLAMA_TOKEN_NULL and leaves the sampler state unchanged if the chain is not admitted or the result could differ from the full path (ties, NaN)
+llama_token common_sampler_sample_candidates(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab);
+
 // generalized version of common_sampler_sample
 //
 // will cross-reference the sampled tokens with a batch of draft tokens and accept those that match

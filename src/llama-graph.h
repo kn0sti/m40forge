@@ -42,6 +42,8 @@ enum llm_graph_type {
     LLM_GRAPH_TYPE_ENCODER,
     LLM_GRAPH_TYPE_DECODER,
     LLM_GRAPH_TYPE_DECODER_MTP,
+    LLM_GRAPH_TYPE_DECODER_MTP_CACHE_ONLY,
+    LLM_GRAPH_TYPE_DECODER_MTP_LAST_QUERY,
 };
 
 enum llm_fused_op {
@@ -889,6 +891,10 @@ struct llm_graph_params {
             return false;
         }
 
+        if (cparams.draft_vocab != other.cparams.draft_vocab) {
+            return false;
+        }
+
         return
             cparams.embeddings              == other.cparams.embeddings              &&
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
@@ -954,6 +960,10 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+
+    // set when t_logits holds only the rows of a token subset: [n_sub] I32 token ids, and their host copy
+    ggml_tensor * t_logits_ids = nullptr;
+    const std::vector<int32_t> * logits_ids = nullptr;
 
     std::vector<ggml_tensor *> t_layer_inp;
 

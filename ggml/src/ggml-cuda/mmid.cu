@@ -1,5 +1,6 @@
 #include "common.cuh"
 #include "mmid.cuh"
+#include "occamy-profile.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -226,9 +227,10 @@ void ggml_cuda_launch_mm_ids_helper(
         return e != nullptr && std::strcmp(e, "1") == 0;
     }();
     const int id = ggml_cuda_get_device();
-    if (allow_route8 && route8_enabled && ggml_cuda_info().devices[id].cc == 520 &&
+    if (allow_route8 && route8_enabled &&
             n_expert_used == 8 && n_experts >= 8 && n_experts <= 256 &&
-            n_tokens >= 256 && n_tokens <= 2048 && nchannels_y > 0) {
+            n_tokens >= 256 && n_tokens <= 2048 && nchannels_y > 0 &&
+            ggml_cuda_occamy_allows(id, GGML_CUDA_OCCAMY_F_ROUTE8, "GGML_CUDA_MMQ_ROUTE8_SM52")) {
         const size_t nbytes_shared = 8 * ((n_tokens + 7) / 8) * sizeof(uint32_t);
         mm_ids_helper_route8<<<n_experts, 256, nbytes_shared, stream>>>
             (ids, ids_src1, ids_dst, expert_bounds, n_tokens, nchannels_y, si1, sis1, write_inverse);

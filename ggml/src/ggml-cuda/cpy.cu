@@ -1,4 +1,5 @@
 #include "cpy.cuh"
+#include "occamy-profile.cuh"
 #include <atomic>
 #include <vector>
 #include <cstdint>
@@ -470,13 +471,14 @@ void ggml_cuda_cpy(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, gg
     static const bool gate_copy_enabled = getenv("GGML_CUDA_GATE_COPY") && atoi(getenv("GGML_CUDA_GATE_COPY"));
     const auto src_begin = reinterpret_cast<uintptr_t>(src0_ddc);
     const auto dst_begin = reinterpret_cast<uintptr_t>(src1_ddc);
-    if (gate_copy_enabled && ggml_cuda_info().devices[ggml_cuda_get_device()].cc == 520 &&
+    if (gate_copy_enabled &&
         src0->type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 &&
         ne00 == 256 && ne01 == 16 && ne02 >= 1 && ne02 <= 2 && src0->ne[3] == 1 &&
         nb00 == 4 && nb01 == 2048 && nb02 == 32768 && nb03 == 32768*ne02 &&
         ne10 == 4096 && ne11 == ne02 && ne12 == 1 && src1->ne[3] == 1 &&
         ggml_is_contiguous(src1) && src_begin%16 == 0 && dst_begin%16 == 0 &&
-        (src_begin + ggml_nbytes(src0) <= dst_begin || dst_begin + ggml_nbytes(src1) <= src_begin)) {
+        (src_begin + ggml_nbytes(src0) <= dst_begin || dst_begin + ggml_nbytes(src1) <= src_begin) &&
+        ggml_cuda_occamy_allows(ggml_cuda_get_device(), GGML_CUDA_OCCAMY_F_GATE_COPY, "GGML_CUDA_GATE_COPY")) {
         static std::atomic<bool> announced{false};
         if (!announced.exchange(true)) GGML_LOG_INFO("gate-copy: engaged sm52 packed gate extraction\n");
         const ggml_cuda_kernel_launch_params params(dim3(32*ne02), dim3(32), 0, main_stream);

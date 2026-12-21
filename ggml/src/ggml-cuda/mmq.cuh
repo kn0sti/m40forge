@@ -2,6 +2,7 @@
 
 #include "common.cuh"
 #include "mmid.cuh"
+#include "occamy-profile.cuh"
 
 #include <cstdlib>
 #include <cstring>
@@ -887,7 +888,25 @@ static constexpr __device__ ggml_cuda_mmq_write_back_t ggml_cuda_mmq_get_write_b
 
 // ---------------------------------------------------------------------------------------------
 
-template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool xmad = false>
+// Each 144-byte Q8_1 MMQ block contains nine aligned vectors. A thread's
+// vector offsets stay constant across K slices, including both halves of an iteration.
+template <int J, int nthreads>
+static __device__ __forceinline__ void copy_token_q8_tile(
+        const int * by0, int * tile_y, const int * vec_offsets) {
+    constexpr int vectors_per_block = sizeof(block_q8_1_mmq)/sizeof(int4);
+    constexpr int nvec = J * vectors_per_block;
+    const int tid = threadIdx.y * warpSize + threadIdx.x;
+#pragma unroll
+    for (int v0 = 0; v0 < nvec; v0 += nthreads) {
+        const int v = v0 + tid;
+        if (v0 + nthreads <= nvec || v < nvec) {
+            reinterpret_cast<int4 *>(tile_y)[v] =
+                reinterpret_cast<const int4 *>(by0)[vec_offsets[v0 / nthreads]];
+        }
+    }
+}
+
+template <ggml_type type, int J, bool fallback, bool fixup, ggml_prec prec_src1, bool xmad = false, bool token_q8 = false, int dot_J = J, bool skip_inactive_j8_warps = false>
 static __device__ __forceinline__ void mul_mat_q_process_tile(
         const char * __restrict__ x, const int offset_x, const int * __restrict__ y,
         const int * __restrict__ ids_dst, float * __restrict__ dst, float * __restrict__ tmp_fixup,
@@ -900,11 +919,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int              qk         = ggml_cuda_type_traits<type>::qk;
     constexpr int              I          = ggml_cuda_mmq_get_I(type, J, fallback, prec_src1);
     constexpr ggml_cuda_mmq_load_tiles_t load_tiles = ggml_cuda_mmq_get_load_tiles<type, J, fallback, prec_src1>();
-    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, J, fallback, prec_src1, xmad>();
+    static_assert(dot_J == J || (J == 16 && dot_J == 8 && type == GGML_TYPE_Q4_0 && xmad && !fallback && !fixup && prec_src1 == GGML_PREC_Q8));
+    constexpr ggml_cuda_mmq_vec_dot_t    vec_dot    = ggml_cuda_mmq_get_vec_dot<type, dot_J, fallback, prec_src1, xmad>();
     constexpr ggml_cuda_mmq_write_back_t write_back = ggml_cuda_mmq_get_write_back<type, J, fallback, prec_src1>();
 
-    extern __shared__ int data_mul_mat_q[];
-    int * tile_y = data_mul_mat_q + J;
+    int * tile_y;
+    if constexpr (token_q8) {
+        extern __shared__ __align__(16) int data_mul_mat_q_token[];
+        tile_y = data_mul_mat_q_token + J;
+    } else {
+        extern __shared__ int data_mul_mat_q[];
+        tile_y = data_mul_mat_q + J;
+    }
     int * tile_x = tile_y + GGML_PAD(J*MMQ_TILE_Y_K, nwarps*warp_size);
 
 #if defined(BLACKWELL_MMA_AVAILABLE)
@@ -919,41 +945,73 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     constexpr int ITER_K          = ggml_cuda_mmq_get_K_vram(type, J, fallback, prec_src1);
     constexpr int blocks_per_iter = ITER_K / qk;
 
+    // With a single J8 column per warp, all lanes share the writeback predicate.
+    static_assert(!skip_inactive_j8_warps || (dot_J == 8 && J == 16 && nwarps == 8 && warp_size == 32));
+    const bool compute_dot = !skip_inactive_j8_warps || int(threadIdx.y) <= tile_y_max_j;
+
     float sum[J*I / (nwarps*warp_size)] = {0.0f};
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
+    constexpr int nthreads = nwarps * warp_size;
+    constexpr int vectors_per_block = sizeof(block_q8_1_mmq)/sizeof(int4);
+    constexpr int nvec = J * vectors_per_block;
+    int vec_offsets[token_q8 ? (nvec + nthreads - 1) / nthreads : 1];
+    if constexpr (token_q8) {
+        static_assert(sz == MMQ_TILE_Y_K && vectors_per_block == 9);
+        const int tid = threadIdx.y * warp_size + threadIdx.x;
+#pragma unroll
+        for (int v0 = 0; v0 < nvec; v0 += nthreads) {
+            const int v = v0 + tid;
+            if (v0 + nthreads <= nvec || v < nvec) {
+                const int col = v / vectors_per_block;
+                vec_offsets[v0 / nthreads] = (ids_dst[col] >> 3) * vectors_per_block + v % vectors_per_block;
+            }
+        }
+    }
 
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
         load_tiles(x, tile_x, offset_x + kb0, tile_x_max_i, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
+            if constexpr (token_q8) {
+                copy_token_q8_tile<J, nthreads>(by0, tile_y, vec_offsets);
+            } else {
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                    tile_y[l] = by0[l];
+                }
             }
         }
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, 0);
+        if (compute_dot) {
+            vec_dot(tile_x, tile_y, sum, 0);
+        }
 
         __syncthreads();
 
         {
             const int * by0 = y + ncols_y * ((kb0 * qk / ne_block) * sz + sz);
+            if constexpr (token_q8) {
+                copy_token_q8_tile<J, nthreads>(by0, tile_y, vec_offsets);
+            } else {
 #pragma unroll
-            for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
-                int l = l0 + threadIdx.y*warp_size + threadIdx.x;
+                for (int l0 = 0; l0 < J * MMQ_TILE_Y_K; l0 += nwarps * warp_size) {
+                    int l = l0 + threadIdx.y*warp_size + threadIdx.x;
 
-                tile_y[l] = by0[l];
+                    tile_y[l] = by0[l];
+                }
             }
         }
 
         __syncthreads();
 
-        vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        if (compute_dot) {
+            vec_dot(tile_x, tile_y, sum, MMQ_TILE_NE_K);
+        }
 
         __syncthreads();
     }
@@ -968,7 +1026,17 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool compact_moe = false, bool xmad = false>
+// A distinct template argument keeps the original bool specializations intact.
+enum ggml_cuda_mmq_compact_variant {
+    MMQ_COMPACT_TAIL_J48_SM52 = 2,
+    MMQ_COMPACT_TAIL_J40_J24_SM52 = 3,
+    MMQ_COMPACT_TOKEN_Q8_SM52 = 4,
+    MMQ_COMPACT_TOKEN_Q8_J8_SM52 = 5,
+    MMQ_COMPACT_DOWN_J8_SM52 = 6,
+    MMQ_COMPACT_TOKEN_Q8_J8_SKIP_SM52 = 7,
+};
+
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, auto compact_moe = false, bool xmad = false>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -981,7 +1049,10 @@ static __global__ void mul_mat_q(
 
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
+        // Keep the diagnostic immediate identical to the released Q4 instantiation.
+#line 990
         NO_DEVICE_CODE;
+#line 1046
         return;
     }
 
@@ -994,6 +1065,9 @@ static __global__ void mul_mat_q(
 
     // In the opt-in non-stream-k specialization only, tmp_fixup carries an
     // int2 tile map instead of a float fixup buffer. Keep the old kernel ABI.
+    constexpr bool skip_inactive_j8_warps = int(compact_moe) == MMQ_COMPACT_TOKEN_Q8_J8_SKIP_SM52;
+    constexpr bool token_j8 = int(compact_moe) == MMQ_COMPACT_TOKEN_Q8_J8_SM52 || skip_inactive_j8_warps;
+    constexpr bool token_q8 = int(compact_moe) == MMQ_COMPACT_TOKEN_Q8_SM52 || token_j8;
     int2 moe_tile = make_int2(0, 0);
     if constexpr (compact_moe) {
         const int2 * tiles = reinterpret_cast<const int2 *>(tmp_fixup);
@@ -1063,12 +1137,19 @@ static __global__ void mul_mat_q(
                     break;
                 }
 
-                ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
+                if constexpr (token_q8) {
+                    // Invalid compute columns may safely read token zero. Their destinations are masked.
+                    ids_dst_shared[j] = j < col_diff - jt*J ? ids_dst[col_low + jt*J + j] : 0;
+                } else {
+                    ids_dst_shared[j] = ids_dst[col_low + jt*J + j];
+                }
             }
             __syncthreads();
         }
 
-        offset_y   += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
+        if constexpr (!token_q8) {
+            offset_y += (col_low + jt*J)*(sizeof(block_q8_1_mmq)/sizeof(int));
+        }
         offset_dst += it*I;
         const float * y_scale_tile = nullptr;
         if constexpr (type == GGML_TYPE_NVFP4) {
@@ -1082,7 +1163,50 @@ static __global__ void mul_mat_q(
         const int offset_x = fastdiv(wt, sample_ratio)*stride_sample_x + fastdiv(zt, channel_ratio)*stride_channel_x + it*I*stride_row_x;
 
         constexpr bool fixup = false;
-        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, xmad>
+        if constexpr (token_j8 || int(compact_moe) == MMQ_COMPACT_DOWN_J8_SM52) {
+            static_assert(type == GGML_TYPE_Q4_0 && J == 16 && !fallback && xmad && prec_src1 == GGML_PREC_Q8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520
+            static_assert(ggml_cuda_mmq_get_nthreads(type, 8, fallback, prec_src1) == nwarps * warp_size);
+            static_assert(ggml_cuda_mmq_get_I(type, 8, fallback, prec_src1) == I);
+            // The J16 map, ID loads, Q8 loads, shared layout and masked writeback
+            // remain the same. All valid outputs occupy the first XMAD column group.
+            if (tile_y_max_j < 8) {
+                mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, xmad, token_q8, 8, skip_inactive_j8_warps>(
+                    x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+                    stride_row_x, ncols_y, stride_col_dst, tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+                return;
+            }
+#endif
+        }
+        if constexpr (int(compact_moe) == MMQ_COMPACT_TAIL_J40_J24_SM52 || (token_q8 && J != 16)) {
+            static_assert(type == GGML_TYPE_Q4_0 && (J == 64 || J == 32) && !fallback && xmad && prec_src1 == GGML_PREC_Q8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520
+            constexpr int narrow_J = J == 64 ? 40 : 24;
+            constexpr int min_j = J / 2;
+            // Use the original map and offsets. Every valid ID fits within the narrower shared layout.
+            if (tile_y_max_j >= min_j && tile_y_max_j < narrow_J) {
+                mul_mat_q_process_tile<type, narrow_J, fallback, fixup, prec_src1, xmad, token_q8>
+                    (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+                     stride_row_x, ncols_y, stride_col_dst, tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+                return;
+            }
+#endif
+        }
+        if constexpr (int(compact_moe) == MMQ_COMPACT_TAIL_J48_SM52 ||
+                      (J == 64 && (int(compact_moe) == MMQ_COMPACT_TAIL_J40_J24_SM52 || token_q8))) {
+            static_assert(type == GGML_TYPE_Q4_0 && J == 64 && !fallback && xmad && prec_src1 == GGML_PREC_Q8);
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 520
+            // The map and offsets still address 64-column tiles. Only the compute
+            // width changes; columns 48..63 have no destinations in this tail.
+            if (tile_y_max_j >= 32 && tile_y_max_j < 48) {
+                mul_mat_q_process_tile<type, 48, fallback, fixup, prec_src1, xmad, token_q8>
+                    (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
+                     stride_row_x, ncols_y, stride_col_dst, tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
+                return;
+            }
+#endif
+        }
+        mul_mat_q_process_tile<type, J, fallback, fixup, prec_src1, xmad, token_q8>
             (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, tmp_fixup, y_scale_tile,
              stride_row_x, ncols_y, stride_col_dst,
              tile_x_max_i, tile_y_max_j, 0, blocks_per_ne00.z);
@@ -1423,7 +1547,7 @@ static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const i
 
 // P3: launch one compact-map mul_mat_q instance of width J over a prebuilt tile map (ntiles CTAs in y;
 // CTAs past tiles[0].x exit). Same arguments as the compact launch below, config/shared memory per J.
-template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool xmad>
+template <ggml_type type, int J, bool fallback, ggml_prec prec_src1, bool xmad, auto compact_mode = true>
 static void launch_mul_mat_q_compact_map(const mmq_args & args, const int2 * tiles, const int ntiles,
                                          const int cc, const int warp_size, cudaStream_t stream) {
     const ggml_cuda_mmq_config config = ggml_cuda_mmq_get_config(type, J, fallback, cc, prec_src1);
@@ -1441,9 +1565,9 @@ static void launch_mul_mat_q_compact_map(const mmq_args & args, const int2 * til
     const uint3 nsamples_y_fd      = init_fastdiv_values(args.nsamples_y);
     const uint3 channel_ratio_fd   = init_fastdiv_values(channel_ratio);
     const uint3 sample_ratio_fd    = init_fastdiv_values(sample_ratio);
-    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, true, xmad>), nbytes_shared);
+    CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, compact_mode, xmad>), nbytes_shared);
     const dim3 grid(nty, static_cast<unsigned int>(ntiles), 1);
-    mul_mat_q<type, J, fallback, prec_src1, true, xmad><<<grid, block_dims, nbytes_shared, stream>>>
+    mul_mat_q<type, J, fallback, prec_src1, compact_mode, xmad><<<grid, block_dims, nbytes_shared, stream>>>
         (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst,
          reinterpret_cast<float *>(const_cast<int2 *>(tiles)), args.y_scale,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
@@ -1466,7 +1590,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
             const char * e = std::getenv("GGML_CUDA_MMQ_XMAD_SM52");
             return e && std::strcmp(e, "1") == 0;
         }();
-        if (enabled && cc == 520 && ggml_cuda_highest_compiled_arch(cc) == 520) {
+        if (enabled && ggml_cuda_occamy_allows(id, GGML_CUDA_OCCAMY_F_XMAD_MMQ, "GGML_CUDA_MMQ_XMAD_SM52")) {
             launch_mul_mat_q<type, J, fallback, prec_src1, true>(ctx, args, stream);
             return;
         }
@@ -1508,12 +1632,13 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                 return e != nullptr && std::strcmp(e, "1") == 0;
             }();
             const int64_t max_tiles = (args.ncols_dst + J - 1) / J + args.nchannels_y - 1;
-            if (compact_enabled && cc == 520 && ggml_cuda_highest_compiled_arch(cc) == 520 &&
+            if (compact_enabled &&
                     args.ids_dst != nullptr && args.expert_bounds != nullptr &&
                     args.ncols_max >= 256 && args.nsamples_x == 1 && args.nsamples_y == 1 &&
                     args.nchannels_x == args.nchannels_y && args.nchannels_y > 0 && args.nchannels_y <= 256 &&
                     args.ncols_dst > 0 && args.ncols_dst <= INT_MAX - J &&
-                    max_tiles > 0 && max_tiles <= 65535 && max_tiles < int64_t(ntx) * ntzw) {
+                    max_tiles > 0 && max_tiles <= 65535 && max_tiles < int64_t(ntx) * ntzw &&
+                    ggml_cuda_occamy_allows(id, GGML_CUDA_OCCAMY_F_MMQ_COMPACT, "GGML_CUDA_MMQ_COMPACT_SM52")) {
                 if constexpr (J == 64) {
                     static const bool tail_enabled = [] {
                         const char * e = std::getenv("GGML_CUDA_MMQ_TAIL_SM52");
@@ -1525,7 +1650,49 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
                         ggml_cuda_pool_alloc<int2> t16(ctx.pool(), args.nchannels_y + 1);
                         ggml_cuda_mmq_make_tail_tiles(args.expert_bounds, t64.get(), t32.get(), t16.get(), args.nchannels_y, stream);
                         CUDA_CHECK(cudaGetLastError());
-                        launch_mul_mat_q_compact_map<type, 64, fallback, prec_src1, xmad>(args, t64.get(), (int) max_tiles, cc, warp_size, stream);
+                        if constexpr (!fallback && xmad) {
+                            static const bool use_j48 = [] {
+                                const char * value = std::getenv("GGML_CUDA_MMQ_TAIL_J48_SM52");
+                                return value && std::strcmp(value, "1") == 0;
+                            }();
+                            static const bool use_j40_j24 = [] {
+                                const char * value = std::getenv("GGML_CUDA_MMQ_TAIL_J40_J24_SM52");
+                                return value && std::strcmp(value, "1") == 0;
+                            }();
+                            if (use_j48 && use_j40_j24 && args.nchannels_y == 256 &&
+                                    (args.ncols_max == 1024 || args.ncols_max == 1020) &&
+                                    args.ncols_dst == 8 * args.ncols_max &&
+                                    ((args.ncols_x == 2048 && args.nrows_x == 512) ||
+                                     (args.ncols_x == 512 && args.nrows_x == 2048))) {
+                                launch_mul_mat_q_compact_map<type, 64, fallback, prec_src1, xmad, MMQ_COMPACT_TAIL_J40_J24_SM52>(
+                                    args, t64.get(), (int) max_tiles, cc, warp_size, stream);
+                                launch_mul_mat_q_compact_map<type, 32, fallback, prec_src1, xmad, MMQ_COMPACT_TAIL_J40_J24_SM52>(
+                                    args, t32.get(), args.nchannels_y, cc, warp_size, stream);
+                                static const bool use_down_j8 = [] {
+                                    const char * value = std::getenv("GGML_CUDA_MMQ_DOWN_J8_SM52");
+                                    return value && std::strcmp(value, "1") == 0;
+                                }();
+                                if (use_down_j8 && args.ncols_x == 512 && args.nrows_x == 2048 &&
+                                        args.ncols_y == args.ncols_dst) {
+                                    launch_mul_mat_q_compact_map<type, 16, fallback, prec_src1, xmad, MMQ_COMPACT_DOWN_J8_SM52>(
+                                        args, t16.get(), args.nchannels_y, cc, warp_size, stream);
+                                } else {
+                                    launch_mul_mat_q_compact_map<type, 16, fallback, prec_src1, xmad>(
+                                        args, t16.get(), args.nchannels_y, cc, warp_size, stream);
+                                }
+                                return;
+                            }
+                            if (use_j48) {
+                                launch_mul_mat_q_compact_map<type, 64, fallback, prec_src1, xmad, MMQ_COMPACT_TAIL_J48_SM52>(
+                                    args, t64.get(), (int) max_tiles, cc, warp_size, stream);
+                            } else {
+                                launch_mul_mat_q_compact_map<type, 64, fallback, prec_src1, xmad>(
+                                    args, t64.get(), (int) max_tiles, cc, warp_size, stream);
+                            }
+                        } else {
+                            launch_mul_mat_q_compact_map<type, 64, fallback, prec_src1, xmad>(
+                                args, t64.get(), (int) max_tiles, cc, warp_size, stream);
+                        }
                         launch_mul_mat_q_compact_map<type, 32, fallback, prec_src1, xmad>(args, t32.get(), args.nchannels_y, cc, warp_size, stream);
                         launch_mul_mat_q_compact_map<type, 16, fallback, prec_src1, xmad>(args, t16.get(), args.nchannels_y, cc, warp_size, stream);
                         return;

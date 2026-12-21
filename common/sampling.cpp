@@ -11,6 +11,7 @@
 #include <cctype>
 #include <climits>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <random>
 #include <unordered_map>
@@ -170,7 +171,104 @@ struct common_sampler {
     }
 
     mutable int64_t t_total_us = 0;
+
+    // candidate path, see common_sampler_sample_candidates()
+    int32_t cand_i_top_k = -1; // chain index of the first top-k, -1 = not admitted
+    int32_t cand_extra   = 0;  // candidates beyond top_k
+    std::vector<float> cand_post = {};
 };
+
+static bool compact_penalties_enabled() {
+    const char * value = std::getenv("LLAMA_COMPACT_PENALTIES");
+    return value == nullptr || std::strcmp(value, "0") != 0;
+}
+
+// Returns P + 1 if the chain admits the candidate path, else 0.
+// Each sampler in front of the first top-k must never raise a logit and lower at most P tokens in total, or be a no-op (conditions mirror the early returns of the samplers).
+// Then the top-k after these samplers lie within the top_k + P strongest raw logits.
+static int32_t candidate_extra(const common_params_sampling & p, const std::vector<llama_logit_bias> & bias) {
+    if (p.mirostat != 0 || p.top_k <= 0) {
+        return 0;
+    }
+
+    int64_t n_lowered = 0;
+    bool    top_k     = false;
+    for (const auto type : p.samplers) {
+        if (type == COMMON_SAMPLER_TYPE_INFILL || type == COMMON_SAMPLER_TYPE_ADAPTIVE_P) {
+            return 0;
+        }
+        if (top_k) {
+            continue;
+        }
+        switch (type) {
+            case COMMON_SAMPLER_TYPE_TOP_K:
+                top_k = true;
+                break;
+            case COMMON_SAMPLER_TYPE_PENALTIES:
+                if (p.penalty_last_n > 0 &&
+                        !(p.penalty_repeat == 1.0f && p.penalty_freq == 0.0f && p.penalty_present == 0.0f)) {
+                    if (!(p.penalty_repeat >= 1.0f && p.penalty_freq >= 0.0f && p.penalty_present >= 0.0f)) {
+                        return 0;
+                    }
+                    n_lowered += p.penalty_last_n; // distinct tokens in the penalty window
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_DRY:
+                if (p.dry_multiplier != 0.0f) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_N_SIGMA:
+                if (!(p.top_n_sigma <= 0.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TYPICAL_P:
+                if (!(p.typ_p >= 1.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_TOP_P:
+                if (!(p.top_p >= 1.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_MIN_P:
+                if (!(p.min_p <= 0.0f)) {
+                    return 0;
+                }
+                break;
+            case COMMON_SAMPLER_TYPE_XTC:
+                if (!(p.xtc_probability <= 0.0f || p.xtc_threshold > 0.5f)) {
+                    return 0;
+                }
+                break;
+            default:
+                return 0; // temperature and anything else in front of top-k
+        }
+    }
+    if (!top_k) {
+        return 0;
+    }
+
+    // the logit-bias search path applies only the first entry per token, so duplicates could differ between the full and the candidate array
+    std::vector<llama_token> tokens;
+    tokens.reserve(bias.size());
+    for (const auto & entry : bias) {
+        if (!(entry.bias <= 0.0f)) {
+            return 0;
+        }
+        tokens.push_back(entry.token);
+    }
+    std::sort(tokens.begin(), tokens.end());
+    if (std::adjacent_find(tokens.begin(), tokens.end()) != tokens.end()) {
+        return 0;
+    }
+    n_lowered += (int64_t) bias.size();
+
+    // a larger window only costs a longer candidate list; rows that need more fall back
+    return (int32_t) std::min<int64_t>(n_lowered, 4096) + 1;
+}
 
 std::string common_params_sampling::print() const {
     char result[1024];
@@ -326,6 +424,9 @@ struct common_sampler * common_sampler_init(
         }
     }
 
+    int32_t cand_i_top_k = -1;
+    int32_t cand_extra   = 0;
+
     // logit bias: user biases + model suppress tokens (-INFINITY)
     {
         std::vector<llama_logit_bias> merged = params.logit_bias;
@@ -339,6 +440,8 @@ struct common_sampler * common_sampler_init(
         if (!merged.empty()) {
             samplers.push_back(llama_sampler_init_logit_bias(llama_vocab_n_tokens(vocab), merged.size(), merged.data()));
         }
+
+        cand_extra = candidate_extra(params, merged);
     }
 
     if (params.mirostat == 0) {
@@ -358,6 +461,9 @@ struct common_sampler * common_sampler_init(
                     }
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_K:
+                    if (cand_i_top_k < 0) {
+                        cand_i_top_k = (int32_t) samplers.size();
+                    }
                     samplers.push_back(llama_sampler_init_top_k(params.top_k));
                     break;
                 case COMMON_SAMPLER_TYPE_TOP_P:
@@ -443,6 +549,11 @@ struct common_sampler * common_sampler_init(
         /* .rng     = */ std::mt19937(llama_sampler_get_seed(chain) ^ 0x9e3779b9u),
     };
 
+    if (cand_extra > 0 && cand_i_top_k >= 0 && !grmr && !rbudget && !params.backend_sampling && compact_penalties_enabled()) {
+        result->cand_i_top_k = cand_i_top_k;
+        result->cand_extra   = cand_extra;
+    }
+
     return result;
 }
 
@@ -525,6 +636,9 @@ struct common_sampler * common_sampler_clone(common_sampler * gsmpl) {
         /* .cur     = */ gsmpl->cur,
         /* .cur_p   = */ gsmpl->cur_p,
         /* .rng     = */ gsmpl->rng,
+        /* .t_total_us   = */ 0,
+        /* .cand_i_top_k = */ gsmpl->cand_i_top_k,
+        /* .cand_extra   = */ gsmpl->cand_extra,
     };
 }
 
@@ -547,6 +661,8 @@ void common_sampler_copy(const common_sampler * src, common_sampler * dst) {
     dst->cur_p.data = src->cur_p.data ? dst->cur.data() : nullptr; // re-point to dst's buffer
     dst->rng        = src->rng;
     dst->t_total_us = src->t_total_us;
+    dst->cand_i_top_k = src->cand_i_top_k;
+    dst->cand_extra   = src->cand_extra;
 }
 
 void common_perf_print(const struct llama_context * ctx, const struct common_sampler * gsmpl) {
@@ -602,6 +718,101 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+static void chain_apply_at(llama_sampler * chain, int32_t i, llama_token_data_array * cur_p) {
+    llama_sampler * smpl = llama_sampler_chain_get(chain, i);
+    if (smpl->iface->apply != nullptr) {
+        llama_sampler_apply(smpl, cur_p);
+    }
+}
+
+llama_token common_sampler_sample_candidates(struct common_sampler * gsmpl, const float * logits, int32_t n_vocab) {
+    if (!gsmpl || gsmpl->cand_i_top_k < 0 || !logits) {
+        return LLAMA_TOKEN_NULL;
+    }
+
+    const int32_t k = gsmpl->params.top_k;
+    if ((int64_t) k + gsmpl->cand_extra > n_vocab / 2) {
+        return LLAMA_TOKEN_NULL;
+    }
+    const int32_t n = k + gsmpl->cand_extra;
+
+    auto & cur   = gsmpl->cur;
+    auto & cur_p = gsmpl->cur_p;
+
+    const auto fail = [&]() {
+        cur_p = { cur.data(), 0, -1, false };
+        return LLAMA_TOKEN_NULL;
+    };
+
+    // collect the n largest logits; every dropped logit is <= thr
+    const auto by_logit = [](const llama_token_data & a, const llama_token_data & b) {
+        return a.logit > b.logit;
+    };
+
+    cur.clear();
+    cur.reserve(2*(size_t) n);
+
+    float thr = -INFINITY;
+    for (int32_t i = 0; i < n_vocab; ++i) {
+        const float v = logits[i];
+        if (v <= thr) {
+            continue;
+        }
+        if (v != v) {
+            return fail(); // NaN has no order, leave it to the full path
+        }
+        cur.push_back({ i, v, 0.0f });
+        if (cur.size() == 2*(size_t) n) {
+            std::nth_element(cur.begin(), cur.begin() + (n - 1), cur.end(), by_logit);
+            cur.resize(n);
+            thr = cur[n - 1].logit;
+        }
+    }
+    if (cur.size() > (size_t) n) {
+        std::nth_element(cur.begin(), cur.begin() + (n - 1), cur.end(), by_logit);
+        cur.resize(n);
+        thr = cur[n - 1].logit;
+    }
+
+    cur_p = { cur.data(), cur.size(), -1, false };
+
+    auto * chain = gsmpl->chain;
+    const int32_t i_top_k = gsmpl->cand_i_top_k;
+
+    for (int32_t i = 0; i < i_top_k; ++i) {
+        chain_apply_at(chain, i, &cur_p);
+    }
+
+    auto & post = gsmpl->cand_post;
+    post.resize(cur_p.size);
+    for (size_t i = 0; i < cur_p.size; ++i) {
+        post[i] = cur_p.data[i].logit;
+    }
+
+    chain_apply_at(chain, i_top_k, &cur_p);
+
+    // same k tokens in the same order as the full path: strictly ordered and above all other logits
+    // the samplers in front of top-k only lower logits, so the dropped ones stay <= thr
+    if (cur_p.size != (size_t) k) {
+        return fail();
+    }
+    for (size_t i = 0; i + 1 < cur_p.size; ++i) {
+        if (!(cur_p.data[i].logit > cur_p.data[i + 1].logit)) {
+            return fail();
+        }
+    }
+    const float t = cur_p.data[k - 1].logit;
+    if (!(t > thr) || std::count_if(post.begin(), post.end(), [t](float v) { return !(v < t); }) != k) {
+        return fail();
+    }
+
+    for (int32_t i = i_top_k + 1; i < llama_sampler_chain_n(chain); ++i) {
+        chain_apply_at(chain, i, &cur_p);
+    }
+
+    return cur_p.data[cur_p.selected].id;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -614,6 +825,16 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     auto & rbudget = gsmpl->rbudget;
     auto & chain = gsmpl->chain;
     auto & cur_p = gsmpl->cur_p; // initialized by set_logits
+
+    if (gsmpl->cand_i_top_k >= 0 &&
+            !llama_get_sampled_probs_ith(ctx, idx) && !llama_get_sampled_logits_ith(ctx, idx) &&
+            llama_get_sampled_token_ith(ctx, idx) == LLAMA_TOKEN_NULL) {
+        const int32_t n_vocab = llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx)));
+        id = common_sampler_sample_candidates(gsmpl, llama_get_logits_ith(ctx, idx), n_vocab);
+        if (id != LLAMA_TOKEN_NULL) {
+            return id;
+        }
+    }
 
     gsmpl->set_logits(ctx, idx);
 

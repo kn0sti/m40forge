@@ -675,6 +675,11 @@ struct llama_model {
     struct ggml_tensor * output_s    = nullptr;
     struct ggml_tensor * output_in_s = nullptr;
 
+    // opt-in reduced MTP draft head (env LLAMA_MTP_DRAFT_VOCAB): the output rows of a token subset
+    struct ggml_tensor * output_dv     = nullptr; // [n_embd, n_dv], type and device of output
+    struct ggml_tensor * output_dv_ids = nullptr; // [n_dv] I32 token ids, same device
+    std::vector<int32_t> draft_vocab_ids;         // host copy, ascending
+
     // NextN/MTP model-level projections
     struct ggml_tensor * nextn_proj_pre  = nullptr;
     struct ggml_tensor * nextn_proj_post = nullptr;

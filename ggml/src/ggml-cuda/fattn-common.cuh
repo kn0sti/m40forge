@@ -45,7 +45,7 @@ static bool ggml_cuda_fattn_env_debug() {
 }
 static int ggml_cuda_fattn_env_maxwell_tune(const int cc) {
     static const int v = ggml_cuda_fattn_env_int("GGML_CUDA_FA_MAXWELL_TUNE");
-    return (GGML_CUDA_CC_IS_NVIDIA(cc) && !fast_fp16_available(cc)) ? v : 0;
+    return (GGML_CUDA_CC_IS_NVIDIA(cc) && cc < GGML_CUDA_CC_PASCAL) ? v : 0;   // Maxwell knob: cc 5.x only
 }
 static int ggml_cuda_fattn_env_kernel() { // 0 = upstream heuristic, 1 = vec, 2 = tile
     static const int v = []() {

@@ -1,0 +1,62 @@
+#!/bin/sh
+# m40forge: Ollama -> llama-server wrapper (template, POSIX sh).
+#
+# Ollama (tested with 0.40.22) starts the llama-server binary in its library directory for every model it loads. This
+# wrapper takes that place. When the model file Ollama passes is one of the GGUFs registered in the config file, it
+# starts the m40forge build through forge/scripts/serve.sh --ollama (kernel switches, launch flags, GPU split and MTP of
+# the model profile appended after Ollama's own arguments). Every other model goes to Ollama's binary unchanged.
+#
+# Install (as root, adjust the paths; an Ollama update replaces llama-server, so repeat the first two steps after it):
+#   OLLAMA_LIB=/usr/local/lib/ollama
+#   mv "$OLLAMA_LIB/llama-server" "$OLLAMA_LIB/llama-server.real"
+#   install -m 755 forge/integration/ollama/llama-server.wrapper "$OLLAMA_LIB/llama-server"
+#   install -D -m 644 forge/integration/ollama/m40forge-ollama.conf.example /etc/m40forge/ollama.conf   # then edit it
+#
+# Matching is by file identity (device + inode via stat -L), not by name. It works when the Ollama blob IS the registered
+# file: register the blob path itself (/path/to/ollama/models/blobs/sha256-...), or hardlink your GGUF into the blob
+# store under its sha256 name (same filesystem) before `ollama create`, so no second copy exists. For split GGUFs Ollama
+# passes a temporary .ollama-split-*/model-00001-of-*.gguf link; it matches the registered first shard by inode and the
+# wrapper hands llama-server the registered path, so the other shards are found next to it.
+#
+# Mmap: profiles that keep large tables on the CPU (qwen4exp: the engram table) force --load-mode mmap themselves.
+# Logs: llama-server output goes to Ollama's log (journalctl -u ollama); serve.sh prints one "m40forge:" line per start.
+
+CONF=${M40FORGE_OLLAMA_CONF:-/etc/m40forge/ollama.conf}
+SELF_DIR=$(dirname "$0")
+REAL=${M40FORGE_OLLAMA_REAL:-$SELF_DIR/llama-server.real}
+
+fileid() { stat -L -c '%d:%i' "$1" 2>/dev/null; }
+
+if [ -r "$CONF" ]; then
+    FORGE_ROOT=''
+    # settings: KEY=VALUE lines (FORGE_ROOT, FORGE_BIN, FORGE_GPU_M40, FORGE_GPU_GTX1080TI)
+    while IFS= read -r line; do
+        case "$line" in
+            FORGE_ROOT=*|FORGE_BIN=*|FORGE_GPU_M40=*|FORGE_GPU_GTX1080TI=*) export "${line?}" ;;
+        esac
+    done < "$CONF"
+    for a in "$@"; do
+        case "$a" in
+            */sha256-*|*.gguf) ;;
+            *) continue ;;
+        esac
+        AID=$(fileid "$a") || continue
+        [ -n "$AID" ] || continue
+        # model lines: model <profile> <GGUF, first shard> [serve.sh options]
+        while read -r kind profile path opts; do
+            [ "$kind" = model ] || continue
+            [ "$(fileid "$path")" = "$AID" ] || continue
+            [ -n "$FORGE_ROOT" ] && [ -x "$FORGE_ROOT/forge/scripts/serve.sh" ] || break
+            # replace Ollama's path of the model by the registered path, keep every other argument
+            n=$#
+            for x in "$@"; do
+                if [ "$x" = "$a" ]; then x=$path; fi
+                set -- "$@" "$x"
+            done
+            shift "$n"
+            # shellcheck disable=SC2086 # opts are word-split on purpose (serve.sh options from the config line)
+            exec "$FORGE_ROOT/forge/scripts/serve.sh" "$profile" --model "$path" $opts --ollama -- "$@"
+        done < "$CONF"
+    done
+fi
+exec "$REAL" "$@"

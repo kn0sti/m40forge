@@ -2,8 +2,10 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-sampler.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <cinttypes>
@@ -735,7 +737,20 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llama_model & model, const llm_
     if (model_head->output == nullptr) {
         throw std::runtime_error("qwen4exp MTP requires output");
     }
-    cur = build_lora_mm(model_head->output, cur, model_head->output_s);
+    // reduced draft head: logits for the listed tokens only, the readback maps rows back to token ids
+    const bool use_dv = cparams.draft_vocab && model_head->output_dv != nullptr &&
+            std::all_of(samplers.begin(), samplers.end(), [](const auto & s) { return llama_sampler_backend_maps_ids(s.second); });
+    if (use_dv) {
+        cur = build_lora_mm(model_head->output_dv, cur, model_head->output_s);
+        res->t_logits_ids = model_head->output_dv_ids;
+        res->logits_ids   = &model_head->draft_vocab_ids;
+        static std::atomic<bool> logged{false};
+        if (!logged.exchange(true)) {
+            LLAMA_LOG_INFO("qwen4exp MTP: draft head over %" PRId64 " tokens\n", model_head->output_dv->ne[1]);
+        }
+    } else {
+        cur = build_lora_mm(model_head->output, cur, model_head->output_s);
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 

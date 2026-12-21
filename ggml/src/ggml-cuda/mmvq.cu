@@ -3,6 +3,7 @@
 #include "unary.cuh"
 #include "vecdotq.cuh"
 #include "sm52-xmad.cuh"
+#include "occamy-profile.cuh"
 
 #include <cstdint>
 #include <cstdlib>
@@ -103,7 +104,8 @@ enum mmvq_parameter_table_id {
     MMVQ_PARAMETERS_RDNA2,
     MMVQ_PARAMETERS_RDNA3_0,
     MMVQ_PARAMETERS_RDNA4,
-    MMVQ_PARAMETERS_GB10
+    MMVQ_PARAMETERS_GB10,
+    MMVQ_PARAMETERS_PASCAL, // upstream GENERIC values; GENERIC keeps the sm52 tuning
 };
 
 static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
@@ -119,6 +121,8 @@ static constexpr __device__ mmvq_parameter_table_id get_device_table_id() {
     return MMVQ_PARAMETERS_TURING;
 #elif __CUDA_ARCH__ == GGML_CUDA_CC_DGX_SPARK
     return MMVQ_PARAMETERS_GB10;
+#elif !defined(GGML_USE_MUSA) && __CUDA_ARCH__ >= GGML_CUDA_CC_PASCAL && __CUDA_ARCH__ < GGML_CUDA_CC_VOLTA
+    return MMVQ_PARAMETERS_PASCAL;
 #else
     return MMVQ_PARAMETERS_GENERIC;
 #endif
@@ -142,6 +146,9 @@ static __host__ mmvq_parameter_table_id get_device_table_id(int cc) {
     }
     if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_DGX_SPARK) {
         return MMVQ_PARAMETERS_GB10;
+    }
+    if (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_PASCAL && ggml_cuda_highest_compiled_arch(cc) < GGML_CUDA_CC_VOLTA) {
+        return MMVQ_PARAMETERS_PASCAL;
     }
     return MMVQ_PARAMETERS_GENERIC;
 }
@@ -469,6 +476,21 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
             default:
                 return 1;
         }
+    } else if (table_id == MMVQ_PARAMETERS_PASCAL) {
+        switch (ncols_dst) {
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+                return 4;
+            case 5:
+            case 6:
+            case 7:
+            case 8:
+                return 2;
+            default:
+                return 1;
+        }
     } else if (table_id == MMVQ_PARAMETERS_GCN) {
         switch (ncols_dst) {
             case 1:
@@ -581,7 +603,8 @@ static constexpr __host__ __device__ int calc_nwarps(ggml_type type, int ncols_d
 }
 
 static constexpr __host__ __device__ int calc_rows_per_block(int ncols_dst, int table_id, bool small_k = false, int nwarps = 1) {
-    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10) {
+    if (table_id == MMVQ_PARAMETERS_GENERIC || table_id == MMVQ_PARAMETERS_GCN || table_id == MMVQ_PARAMETERS_TURING || table_id == MMVQ_PARAMETERS_GB10 ||
+            table_id == MMVQ_PARAMETERS_PASCAL) {
         switch (ncols_dst) {
             case 1:
                 return small_k ? nwarps : 1;
@@ -1280,7 +1303,8 @@ static void mul_mat_vec_q_switch_fusion(
         const uint32_t stride_channel_y, const uint32_t stride_channel_dst, const uint3 sample_ratio,
         const uint32_t stride_sample_x, const uint32_t stride_sample_y, const uint32_t stride_sample_dst,
         const dim3 & block_nums, const dim3 & block_dims, const int nbytes_shared,
-        const uint32_t ids_stride, cudaStream_t stream) {
+        const uint32_t ids_stride, cudaStream_t stream, const bool sm52) {
+    GGML_UNUSED(sm52);
 
     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr ||
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
@@ -1302,7 +1326,7 @@ static void mul_mat_vec_q_switch_fusion(
         }
     }
     if constexpr (type == GGML_TYPE_Q4_0 && c_ncols_dst <= 4) {
-        if (mmvq_sm52_enabled() && (c_ncols_dst == 1 || !has_fusion)) {
+        if (sm52 && (c_ncols_dst == 1 || !has_fusion)) {
             const ggml_cuda_kernel_launch_params lp = ggml_cuda_kernel_launch_params(block_nums, block_dims, nbytes_shared, stream);
             if (has_fusion) {
                 ggml_cuda_kernel_launch(mul_mat_vec_q<type, c_ncols_dst, c_ncols_dst == 1, small_k, halve_iters, false, true>, lp,
@@ -1345,7 +1369,8 @@ static void mul_mat_vec_q_moe_launch(
         const uint32_t stride_row_x, const uint32_t stride_col_y, const uint32_t stride_col_dst,
         const uint32_t stride_channel_x, const uint32_t stride_channel_y, const uint32_t stride_channel_dst,
         const uint32_t ncols_dst, const uint32_t ids_stride,
-        const int warp_size, const int nchannels_dst, cudaStream_t stream) {
+        const int warp_size, const int nchannels_dst, cudaStream_t stream, const bool sm52) {
+    GGML_UNUSED(sm52);
 
     constexpr int rows_per_block = 2; // 2 gives best perf based on tuning
     const int64_t nblocks_rows = (nrows_x + rows_per_block - 1) / rows_per_block;
@@ -1357,7 +1382,7 @@ static void mul_mat_vec_q_moe_launch(
                             fusion.x_scale != nullptr || fusion.gate_scale != nullptr;
 
     if constexpr (type == GGML_TYPE_Q4_0) {
-        if (mmvq_sm52_enabled()) {
+        if (sm52) {
             if (has_fusion) {
                 ggml_cuda_kernel_launch(mul_mat_vec_q_moe<type, rows_per_block, true, true>, launch_params,
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y, nrows_x,
@@ -1404,6 +1429,36 @@ static __global__ void head_rowpack_sm52(const void * __restrict__ w,
     if (lane == 0) { y[row] = acc; }
 }
 
+static_assert(QI4_0 == 4 && VDR_Q4_0_Q8_1_MMVQ == 2);
+static_assert(sizeof(block_q4_0) == 18 && sizeof(block_q8_1) == 36);
+
+static __global__ void head_n1(const void * __restrict__ w,
+        const block_q8_1 * __restrict__ x, float * __restrict__ y, const int nrows) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 4 + threadIdx.x / 32;
+    if (row >= nrows) return;
+    const auto *weights = static_cast<const block_q4_0 *>(w) + row * 64;
+    const int kqs = 2 * (lane & 1);
+    float acc = 0.0f;
+#pragma unroll 1
+    for (int kb = lane / 2; kb < 64; kb += 16) {
+        ggml_cuda_sm52_i16x4 packed_y[1][4];
+        float2 scales[1];
+        mmvq_sm52_q4_0_load_y<1, 2>(x, 64, kb, kqs, packed_y, scales);
+        mmvq_sm52_q4_0_dot<1, 2>(weights + kb, kqs, packed_y, scales, &acc, 1);
+    }
+    acc = warp_reduce_sum<32>(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// row count of a reduced draft head that may also take the head kernel, 0 = none
+static std::atomic<int> head_rowpack_extra_rows{0};
+
+extern "C" __attribute__((visibility("default")))
+void ggml_backend_cuda_head_rowpack_rows_v1(int64_t rows) {
+    head_rowpack_extra_rows.store(rows > 0 && rows < 248320 ? (int) rows : 0, std::memory_order_relaxed);
+}
+
 static bool head_rowpack_enabled() {
     static const bool enabled = [] {
         const char * e = getenv("GGML_CUDA_HEAD_ROWPACK_SM52");
@@ -1436,21 +1491,51 @@ static void mul_mat_vec_q_switch_ncols_dst(
 
     const bool has_ids = ids != nullptr;
 
+    // XMAD Q4_0 dot: Maxwell knob, the profile keeps it off where __dp4a exists
+    const bool sm52 = type == GGML_TYPE_Q4_0 && mmvq_sm52_enabled() &&
+        ggml_cuda_occamy_allows(device, GGML_CUDA_OCCAMY_F_XMAD_MMVQ, "GGML_CUDA_MMVQ_SM52");
+
     if constexpr (type == GGML_TYPE_Q4_0) {
         const bool no_fusion = !fusion.gate && !fusion.x_bias && !fusion.gate_bias &&
                                !fusion.x_scale && !fusion.gate_scale && !fusion.shared_up;
-        if (head_rowpack_enabled() && cc == 520 && warp_size == 32 && !ids && no_fusion &&
-                ncols_x == 2048 && nrows_x == 248320 && ncols_dst == 1 &&
+        const int extra_rows = head_rowpack_extra_rows.load(std::memory_order_relaxed);
+        const bool head_rows = nrows_x == 248320 || (extra_rows > 0 && nrows_x == extra_rows);
+        if (head_rowpack_enabled() && warp_size == 32 && !ids && no_fusion &&
+                ncols_x == 2048 && head_rows && ncols_dst == 1 &&
                 stride_row_x == 64 && stride_col_dst == nrows_x &&
                 nchannels_x == 1 && nchannels_y == 1 && nchannels_dst == 1 &&
-                nsamples_x == 1 && nsamples_dst == 1) {
+                nsamples_x == 1 && nsamples_dst == 1 &&
+                ggml_cuda_occamy_allows(device, GGML_CUDA_OCCAMY_F_HEAD_ROWPACK, "GGML_CUDA_HEAD_ROWPACK_SM52")) {
             static std::atomic<bool> reported{false};
-            if (getenv("GGML_CUDA_OCCAMY_DEBUG") && !reported.exchange(true)) {
+            static std::atomic<bool> reported_extra{false};
+            if (nrows_x == 248320 && getenv("GGML_CUDA_OCCAMY_DEBUG") && !reported.exchange(true)) {
                 fprintf(stderr, "head-rowpack: engaged sm52 Q4_0 K2048 rows248320 columns1 rows_per_block4\n");
             }
+            if (nrows_x != 248320 && getenv("GGML_CUDA_OCCAMY_DEBUG") && !reported_extra.exchange(true)) {
+                fprintf(stderr, "head-rowpack: engaged sm52 Q4_0 K2048 rows%d columns1 rows_per_block4 (draft vocab)\n", nrows_x);
+            }
             const ggml_cuda_kernel_launch_params params(dim3((nrows_x + 3)/4), dim3(128), 0, stream);
-            ggml_cuda_kernel_launch(head_rowpack_sm52, params, vx,
-                    static_cast<const block_q8_1 *>(vy), dst, nrows_x);
+            static const bool use_xmad_env = [] {
+                const char *value = getenv("GGML_CUDA_HEAD_ROWPACK_N1_XMAD_SM52");
+                return value && value[0] == '1' && !value[1];
+            }();
+            const bool use_xmad = use_xmad_env &&
+                ggml_cuda_occamy_allows(device, GGML_CUDA_OCCAMY_F_XMAD_MMVQ, "GGML_CUDA_HEAD_ROWPACK_N1_XMAD_SM52");
+            if (use_xmad) {
+                ggml_cuda_kernel_launch(head_n1, params, vx,
+                        static_cast<const block_q8_1 *>(vy), dst, nrows_x);
+            } else {
+                ggml_cuda_kernel_launch(head_rowpack_sm52, params, vx,
+                        static_cast<const block_q8_1 *>(vy), dst, nrows_x);
+            }
+            static const bool witness = getenv("GGML_CUDA_HEAD_ROWPACK_N1_XMAD_SM52") != nullptr;
+            if (witness) {
+                static std::atomic<bool> witnessed{false};
+                if (!witnessed.load(std::memory_order_relaxed) && !witnessed.exchange(true)) {
+                    fprintf(stderr, "head_n1_launch arm=%s M=248320 K=2048 N=1 grid=62080 block=128\n",
+                            use_xmad ? "xmad" : "stock");
+                }
+            }
             return;
         }
     }
@@ -1528,7 +1613,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, nrows_x,
             stride_row_x, stride_col_y, stride_col_dst,
             stride_channel_x, stride_channel_y, stride_channel_dst,
-            ncols_dst, ids_stride, warp_size, nchannels_dst, stream);
+            ncols_dst, ids_stride, warp_size, nchannels_dst, stream, sm52);
         return;
     }
 
@@ -1553,7 +1638,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
                     vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                     channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst, sample_ratio_fd,
                     stride_sample_x, stride_sample_y, stride_sample_dst, dims.first, dims.second, 0, ids_stride,
-                    stream);
+                    stream, sm52);
             };
 
             if (should_use_small_k(c_ncols_dst)) {
@@ -1570,7 +1655,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 3: {
             constexpr int c_ncols_dst = 3;
@@ -1578,7 +1663,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 4: {
             constexpr int c_ncols_dst = 4;
@@ -1586,7 +1671,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 5: {
             constexpr int c_ncols_dst = 5;
@@ -1594,7 +1679,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 6: {
             constexpr int c_ncols_dst = 6;
@@ -1602,7 +1687,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 7: {
             constexpr int c_ncols_dst = 7;
@@ -1610,7 +1695,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         case 8: {
             constexpr int c_ncols_dst = 8;
@@ -1618,7 +1703,7 @@ static void mul_mat_vec_q_switch_ncols_dst(
             mul_mat_vec_q_switch_fusion<type, c_ncols_dst>(vx, vy, ids, fusion, dst, ncols_x, nchannels_y_fd, stride_row_x, stride_col_y, stride_col_dst,
                  channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
                  sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst,
-                 dims.first, dims.second, 0, ids_stride, stream);
+                 dims.first, dims.second, 0, ids_stride, stream, sm52);
         } break;
         default:
             GGML_ABORT("fatal error");
@@ -1901,7 +1986,17 @@ void ggml_cuda_mul_mat_vec_q(
         }
         if (use_cache) {
             src1_q8_1 = (char *) ctx.q8r_buf;
-            if (!(ctx.q8r_valid && memcmp(key, ctx.q8r_key, sizeof(key)) == 0)) {
+            const bool hit = ctx.q8r_valid && memcmp(key, ctx.q8r_key, sizeof(key)) == 0;
+            static const bool trace = getenv("GGML_CUDA_GATE_Q8X2_TRACE") != nullptr;
+            if (trace && ne10 == 4096 && ne11 == 2 && ne12 == 1 && ne13 == 1 && src0->type == GGML_TYPE_Q4_0 && src0->ne[1] == 2048) {
+                static std::atomic<uint64_t> hits{0}, misses{0};
+                const uint64_t n = hit ? ++hits : ++misses;
+                if (n <= 12 || (n & (n - 1)) == 0) {
+                    fprintf(stderr, "gate-q8x2 projection %s plan=%llu node=%s\n",
+                            hit ? "hit" : "miss", (unsigned long long) n, src1->name);
+                }
+            }
+            if (!hit) {
                 quantize_row_q8_1_cuda(src1_d, nullptr, src1_q8_1, src0->type, ne10, s11, s12, s13, ne10_padded, ne11, ne12, ne13, stream);
                 memcpy(ctx.q8r_key, key, sizeof(key));
                 ctx.q8r_lo    = (const char *) src1->data;
