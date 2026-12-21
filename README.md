@@ -44,7 +44,7 @@ request, MTP with one draft token. Method, more rows and the numerics checks: [d
 
 | Setup | Greedy | Chat sampling | Prefill 7.6k |
 |---|---:|---:|---:|
-| stock Ollama 0.40.22, M40, IQ4_XS | 46 (Ollama's defaults) | | 305 |
+| stock Ollama 0.40.22, both cards, IQ4_XS | 46 (Ollama's defaults) | | 305 |
 | llamaxwell-35, M40 | 106 | 73 | 540 |
 | m40forge, M40 | 104 | 97 | 540 |
 | **m40forge, GTX 1080 Ti + M40** | **110** | **106** | **679** |

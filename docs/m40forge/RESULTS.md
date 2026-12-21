@@ -38,7 +38,7 @@ requantized from Q6_K). MTP 1. Decode figures use the `prose_de` prompt.
 
 | Setup | Weights | Greedy | Chat sampling | Prefill 7.6k |
 |---|---|---:|---:|---:|
-| Ollama 0.40.22, stock runner, M40 | IQ4_XS | 46 (1) | | 305 |
+| Ollama 0.40.22, stock runner, both cards | IQ4_XS | 46 (1) | | 305 |
 | llamaxwell-35 (upstream R3 kernels), M40 | Q4_0 | 106 | 73 | 540 |
 | **m40forge, M40** | Q4_0 | 104 | **97** | 540 |
 | **m40forge, GTX 1080 Ti + M40** | Q4_0 | **110** | **106** | **679** |
@@ -55,7 +55,8 @@ What the rows show:
   candidate path (see [HOW-IT-WORKS.md](HOW-IT-WORKS.md#exact-sampling)) gives the same tokens for a fixed seed.
 - **Second card: 104 -> 110 greedy (+6 %), 97 -> 106 with sampling (+9 %), 540 -> 679 prefill (+26 %)**: the GTX 1080
   Ti takes the front 35 % of the layers with its own sm_61 build of the fused kernels.
-- Against stock Ollama: 2.4x decode and 2.2x prefill with both cards (2.3x and 1.8x on the M40 alone).
+- Against stock Ollama on both cards: 2.4x decode and 2.2x prefill with both cards (2.3x and 1.8x with m40forge on the
+  M40 alone).
 
 Quality: no measurable quality loss on our test sets, neither from Q4_0 vs. IQ4_XS nor from two cards vs. one (the
 M40 path is bit-identical anyway). The same build serves this model at 110.7 greedy / 655 prefill when it also carries

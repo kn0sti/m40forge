@@ -73,7 +73,7 @@ class reaches 110 on the same cards because it moves fewer bytes per token and h
 | Long Qwen4 prompts | Upstream known issue: prompts longer than two ubatches can give different greedy output per request (MoE fusion group + graph reordering); see [docs/qwen4/README.md](../qwen4/README.md). |
 | Toolchain | CUDA 12.x only: CUDA 13 dropped sm_52 and sm_61. With CUDA 12.4, gcc <= 13. |
 | Profilers | nvprof metrics fail with driver 580 on these cards and Nsight Compute does not support Maxwell or Pascal: only timing measurements are possible. |
-| Ollama | The wrapper was tested with Ollama 0.40.22. Later Ollama versions crashed on these cards in our tests, independent of m40forge. |
+| Ollama | The wrapper was tested with Ollama 0.40.22. Later Ollama versions have a reported crash on Maxwell/Pascal cards, independent of m40forge; we have not tested them ourselves. |
 | Validation scope | Tested on one Tesla M40 and one GTX 1080 Ti. A Quadro M6000 takes the same paths as the M40; other sm_61 cards (TITAN X/Xp, P40) should behave like the 1080 Ti but are untested. |
 
 ## Related work
