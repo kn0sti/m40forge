@@ -1,9 +1,9 @@
 # Kernels and switches
 
-Who wrote what. **Upstream** = average-user-887/llamaxwell-35 (branches `main` R3 v5 and `qwen4-perf-rc-20261211`),
-on top of ggml-org/llama.cpp. **m40forge** = this fork. Every m40forge kernel is opt-in through a switch; with the
-switches off the code paths are the upstream ones. The model profiles (`forge/models/*.env`) list the switches each
-model runs with.
+Who wrote what. **Upstream** = average-user-887/llamaxwell-35 (branches `main` at `14040bb`, which is R3 v5 plus 12
+later commits, and `qwen4-perf-rc-20261211`), on top of ggml-org/llama.cpp. **m40forge** = this fork. Every m40forge
+kernel is opt-in through a switch; with the switches off the code paths are the upstream ones. The model profiles
+(`forge/models/*.env`) list the switches each model runs with.
 
 ## Upstream kernels (llamaxwell-35)
 

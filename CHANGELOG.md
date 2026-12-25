@@ -5,8 +5,8 @@ machine are in [docs/m40forge/RESULTS.md](docs/m40forge/RESULTS.md).
 
 ## v0.1.0 (December 2026)
 
-First version. Based on llama.cpp b11552 and llamaxwell-35 (`main` at R3 v5 and `qwen4-perf-rc-20261211`). Source only: no
-binaries, no model weights.
+First version. Based on llama.cpp b11552 and llamaxwell-35 (`main` at `14040bb`, which is R3 v5 plus 12 later commits, and
+`qwen4-perf-rc-20261211`). Source only: no binaries, no model weights.
 
 ### Added on top of llamaxwell-35
 
@@ -30,6 +30,12 @@ binaries, no model weights.
 - Docs: the stock Ollama figures (46 decode, 305 prefill) were measured on both cards, not on the M40 alone.
 - `check-model.py` no longer reports a mismatch for Qwen4 files made with the m40forge recipe: the hyper-connection
   matrices of the MTP layer are Q5_K there on purpose. It now also checks the merged `hc_*_down_inject` matrices.
+- `serve.sh`: a command hidden in one value of a profile (`FORGE_MIN_FREE_MIB_GTX1080TI`) was executed, even with
+  `--dry-run`. Profile values are never run as code now, and a test checks every key.
+- The Ollama wrapper no longer ignores a config with CRLF line endings or without a newline at its end.
+- Docs: two-card prefill for the Qwen3.6 class is 655, the figure of a build with the Qwen4 code, like this repository. The
+  679 given before came from a build without it. The header picture now says which cards it compares, and
+  [LIMITS.md](docs/m40forge/LIMITS.md) shows the arithmetic behind the floor for Qwen4.
 - The workflows inherited from llama.cpp are gone. One small CI checks the scripts and a CPU build; it has no GPU.
 
 ### Known limits
