@@ -6,7 +6,7 @@
 # starts the m40forge build through forge/scripts/serve.sh --ollama (kernel switches, launch flags, GPU split and MTP of
 # the model profile appended after Ollama's own arguments). Every other model goes to Ollama's binary unchanged.
 #
-# Install (as root, adjust the paths; an Ollama update replaces llama-server, so repeat the first two steps after it):
+# Install (as root, adjust the paths; an Ollama update replaces llama-server, so repeat the mv and the first install after it):
 #   OLLAMA_LIB=/usr/local/lib/ollama
 #   mv "$OLLAMA_LIB/llama-server" "$OLLAMA_LIB/llama-server.real"
 #   install -m 755 forge/integration/ollama/llama-server.wrapper "$OLLAMA_LIB/llama-server"

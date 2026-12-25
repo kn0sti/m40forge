@@ -104,6 +104,9 @@ reference. Print one line per row and a summary at exit. Check modes synchronize
 A new card type is a `forge/gpus/<card>.env` with `FORGE_GPU_MATCH` (regex on the `nvidia-smi` name) and any switch it
 needs; `serve.sh` currently knows the roles "M40" and "GTX 1080 Ti", so a third card type also needs a few lines there.
 
+`python3 forge/tests/test_forge.py` loads every profile without a GPU. With `FORGE_TEST_BIN=build-fat/bin` it also checks
+that llama-server accepts the launch flags.
+
 ## 7. Validate
 
 Follow [VALIDATION.md](VALIDATION.md): the SASS of existing kernels unchanged (`scripts/m40/sass-diff.py` with a filter),
