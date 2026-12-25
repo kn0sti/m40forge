@@ -1,5 +1,8 @@
 # Release process
 
+> **Note (m40forge):** this page describes how llama.cpp makes its releases. It is kept for reference; the workflow and the
+> version numbers below are not those of m40forge. m40forge releases are listed in [CHANGELOG.md](../CHANGELOG.md).
+
 llama.cpp uses [semantic versioning](https://semver.org) (`MAJOR.MINOR.PATCH`).
 
 ## Version bump guidelines
@@ -26,7 +29,7 @@ identify which PRs require a version bump before cutting a release._
 
 ## Making a release
 
-Releases are created by running the [make-release](.github/workflows/make-release.yml)
+Releases are created by running the [make-release](https://github.com/ggml-org/llama.cpp/blob/b11552/.github/workflows/make-release.yml)
 which is a manual workflow.
 
 The workflow runs against the branch selected in the "Run workflow" dialog
