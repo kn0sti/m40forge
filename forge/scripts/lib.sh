@@ -66,5 +66,5 @@ forge_gpu_find() {
 
 # forge_gpu_free ID -> free MiB of the GPU with index or UUID ID (empty if unknown)
 forge_gpu_free() {
-    forge_gpu_list | awk -F'|' -v id="$1" '$1 == id || $2 == id { print $4; exit }'
+    forge_gpu_list | awk -F'|' -v id="$1" '$1 == id || $2 == id { if ($4 ~ /^[0-9]+$/) print $4; exit }'
 }

@@ -77,6 +77,9 @@ MTP=${OPT_MTP:-${FORGE_MTP:-0}}
 SPLIT=${OPT_SPLIT:-${FORGE_SPLIT:-35,65}}
 [[ "$MTP" =~ ^[0-9]+$ ]] || forge_die "--mtp must be a number"
 [[ "$SPLIT" =~ ^[0-9]+,[0-9]+$ ]] || forge_die "--split must look like 35,65"
+# -ge evaluates its operands as arithmetic, and that runs a $(...) inside them: only digits may get there
+MIN_FREE=${FORGE_MIN_FREE_MIB_GTX1080TI:-9000}
+[[ "$MIN_FREE" =~ ^[0-9]+$ ]] || forge_die "FORGE_MIN_FREE_MIB_GTX1080TI must be a number (MiB)"
 
 # ---------------------------------------------------------------- GPUs
 pick_gpu() {   # pick_gpu PROFILE -> sets GPU_ID (index or UUID) or leaves it empty
@@ -103,11 +106,10 @@ case "$GPUS" in
         TWO=0
         if [[ -n "$GTX_ID" ]]; then
             free=$(forge_gpu_free "$GTX_ID" || true)
-            need=${FORGE_MIN_FREE_MIB_GTX1080TI:-9000}
-            if [[ -n "$free" && "$free" -ge "$need" ]]; then
+            if [[ -n "$free" && "$free" -ge "$MIN_FREE" ]]; then
                 TWO=1
             else
-                forge_note "GTX 1080 Ti has ${free:-unknown} MiB free (< $need): using the M40 alone"
+                forge_note "GTX 1080 Ti has ${free:-unknown} MiB free (< $MIN_FREE): using the M40 alone"
             fi
         fi ;;
     *) forge_die "--gpus must be auto, m40 or m40+1080ti" ;;

@@ -29,8 +29,10 @@ fileid() { stat -L -c '%d:%i' "$1" 2>/dev/null; }
 
 if [ -r "$CONF" ]; then
     FORGE_ROOT=''
+    CR=$(printf '\r')       # tolerate CRLF files and a last line without a newline: otherwise the model is not recognised
     # settings: KEY=VALUE lines (FORGE_ROOT, FORGE_BIN, FORGE_GPU_M40, FORGE_GPU_GTX1080TI)
-    while IFS= read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%"$CR"}
         case "$line" in
             FORGE_ROOT=*|FORGE_BIN=*|FORGE_GPU_M40=*|FORGE_GPU_GTX1080TI=*) export "${line?}" ;;
         esac
@@ -43,8 +45,9 @@ if [ -r "$CONF" ]; then
         AID=$(fileid "$a") || continue
         [ -n "$AID" ] || continue
         # model lines: model <profile> <GGUF, first shard> [serve.sh options]
-        while read -r kind profile path opts; do
+        while read -r kind profile path opts || [ -n "$kind" ]; do
             [ "$kind" = model ] || continue
+            path=${path%"$CR"} opts=${opts%"$CR"}
             [ "$(fileid "$path")" = "$AID" ] || continue
             [ -n "$FORGE_ROOT" ] && [ -x "$FORGE_ROOT/forge/scripts/serve.sh" ] || break
             # replace Ollama's path of the model by the registered path, keep every other argument

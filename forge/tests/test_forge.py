@@ -98,7 +98,8 @@ class ForgeTest(unittest.TestCase):
         e['PATH'] = self.fake + os.pathsep + e['PATH']
         e.update(env or {})
         p = subprocess.run(cmd, env=e, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=120)
-        self.assertEqual(p.returncode, rc, f'{cmd}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}')
+        if rc is not None:
+            self.assertEqual(p.returncode, rc, f'{cmd}\n--- stdout\n{p.stdout}\n--- stderr\n{p.stderr}')
         return p
 
     def dry(self, model_profile, *args, **kw):
@@ -158,6 +159,41 @@ class ForgeTest(unittest.TestCase):
         self.assertEqual(env['GGML_CUDA_MAXWELL_GRAPHS'], '0')      # CUDA graphs are single-slot
         self.run_cmd(SERVE, 'qwen35moe', '--model', self.model, '--no-such-option', rc=1)
         self.run_cmd(SERVE, 'no-such-profile', '--model', self.model, rc=1)
+
+    def test_profile_is_data(self):
+        """No value of a profile is run as code. bash arithmetic ([[ $x -ge 1 ]]) would run the $(...) in this one."""
+        ran = os.path.join(self.tmp, 'ran')
+        path = os.path.join(self.tmp, 'other.env')
+        for name in PROFILES:
+            keys = [k for k in profile(name) if k.startswith('FORGE_')] + ['GGML_X', 'LLAMA_X']
+            for key in keys:
+                with self.subTest(name, key=key):
+                    with open(os.path.join(MODELS, name + '.env'), encoding='utf-8') as f:
+                        lines = [line for line in f if not line.startswith(key + '=')]
+                    with open(path, 'w', encoding='utf-8') as f:
+                        f.writelines(lines + [f'{key}=BASH_VERSINFO[$(touch {ran};echo 0)]\n'])
+                    self.run_cmd(SERVE, path, '--model', self.model, '--dry-run', rc=None)
+                    self.run_cmd(QUANTIZE, path, 'in.gguf', 'out.gguf', '--dry-run', rc=None)
+                    if os.path.exists(ran):
+                        os.remove(ran)
+                        self.fail(f'the value of {key} was executed')
+        err = self.run_cmd(SERVE, 'qwen35moe', '--model', self.model, '--dry-run', rc=1,
+                           env={'FORGE_MIN_FREE_MIB_GTX1080TI': '9 GB'}).stderr
+        self.assertIn('FORGE_MIN_FREE_MIB_GTX1080TI must be a number', err)
+
+    def test_unknown_free_memory(self):
+        env, _, err = self.dry('qwen35moe', gpus=(GTX.replace('11000', '[N/A]'), M40))
+        self.assertEqual(env['CUDA_VISIBLE_DEVICES'], 'GPU-fake-m40')
+        self.assertIn('unknown MiB free', err)
+        self.assertNotIn('syntax error', err)
+
+    def test_debug_switch_is_unset(self):
+        """Any value of GGML_CUDA_OCCAMY_DEBUG, even 0, turns the slow debug log on: serve.sh has to remove it."""
+        write_exec(os.path.join(self.fake, 'llama-server'), '#!/bin/sh\necho "debug=${GGML_CUDA_OCCAMY_DEBUG-unset}"\n')
+        args = (SERVE, 'qwen35moe', '--model', self.model, '--bin', self.fake)
+        env = {'GGML_CUDA_OCCAMY_DEBUG': '0'}
+        self.assertEqual(self.run_cmd(*args, env=env).stdout, 'debug=unset\n')
+        self.assertEqual(self.run_cmd(*args, env={**env, 'FORGE_KEEP_DEBUG': '1'}).stdout, 'debug=0\n')
 
     def test_draft_vocab(self):
         env, _, err = self.dry('qwen4exp')
@@ -226,6 +262,16 @@ class ForgeTest(unittest.TestCase):
         self.assertNotIn(' -ts ', out)
         out = self.run_cmd(start, '--model', other, '--port', '1234', env=env).stdout
         self.assertEqual(out, f'REAL --model {other} --port 1234\n')
+        for text in (f'FORGE_ROOT={ROOT}\r\nFORGE_BIN={self.fake}\r\nmodel qwen4exp {self.model}\r\n',     # CRLF
+                     f'FORGE_ROOT={ROOT}\r\nFORGE_BIN={self.fake}\r\nmodel qwen4exp {self.model} --mtp 2\r\n',
+                     f'FORGE_ROOT={ROOT}\nFORGE_BIN={self.fake}\nmodel qwen4exp {self.model}',                # no last newline
+                     f'model qwen4exp {self.model}\nFORGE_BIN={self.fake}\nFORGE_ROOT={ROOT}'):
+            with open(conf, 'w', newline='') as f:
+                f.write(text)
+            with self.subTest(conf=text):
+                out = self.run_cmd(start, '--model', blob, '--port', '1234', env=env).stdout
+                self.assertTrue(out.startswith(f'FORGE --model {self.model} --port 1234 '), out)
+                self.assertNotIn('\r', out)
         env['M40FORGE_OLLAMA_CONF'] = os.path.join(self.tmp, 'missing.conf')
         self.assertTrue(self.run_cmd(start, '--model', blob, env=env).stdout.startswith('REAL '))
 
