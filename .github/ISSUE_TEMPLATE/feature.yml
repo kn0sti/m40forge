@@ -1,0 +1,13 @@
+name: Idea
+description: A model, a card, a kernel or a script improvement.
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: idea
+    attributes:
+      label: What should m40forge do, and what would you use it for?
+      description: >
+        Known open work is in docs/m40forge/ROADMAP.md. For a new model, please say whether check-model.py finds the same
+        shapes as one of the profiles (docs/m40forge/ADDING-A-MODEL.md, step 0).
+    validations:
+      required: true

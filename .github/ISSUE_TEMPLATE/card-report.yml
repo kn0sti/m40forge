@@ -1,0 +1,39 @@
+name: Results on your card
+description: Measurements from another machine, good or bad. Cards beyond the Tesla M40 and the GTX 1080 Ti are untested so far.
+title: "Results: "
+body:
+  - type: input
+    id: cards
+    attributes:
+      label: Cards and how they are connected
+      placeholder: Tesla P40 24 GB, PCIe 3.0 x16
+    validations:
+      required: true
+  - type: textarea
+    id: system
+    attributes:
+      label: System
+      description: CPU, RAM, driver, CUDA version, compiler, m40forge commit.
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model and quantization
+      description: Source of the GGUF, recipe, output of check-model.py.
+    validations:
+      required: true
+  - type: textarea
+    id: bench
+    attributes:
+      label: Benchmark
+      description: The serve.sh command and the full output of `python3 -I forge/bench/bench.py --url http://127.0.0.1:8080`.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Kernel lines from the log
+      description: The lines with `occamy-profile:`, `window rejected` and `blocked`. They show which kernels ran on your card.
+      render: text

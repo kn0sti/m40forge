@@ -1,16 +1,14 @@
-## Overview
+## What and why
 
-<!-- Describe what this PR does and why. Be concise but complete -->
+<!-- What changes, and what it is good for. -->
 
-## Additional information
+## How it was tested
 
-<!-- You can provide more details and link related discussions here. Delete this section if not applicable -->
+<!-- Commands and results. For kernel changes: card, driver, CUDA version, check mode or test-backend-ops output, and
+     bench.py before and after. If you could not test something, say so. -->
 
-## Requirements
+- [ ] `python3 forge/tests/test_forge.py` passes (changes in `forge/`)
+- [ ] The Tesla M40 path is unchanged, or the difference is explained (changes in `ggml/src/ggml-cuda/`, see docs/m40forge/VALIDATION.md)
+- [ ] Code or ideas from other projects are credited in NOTICE.md
 
-<!-- IMPORTANT: Please do NOT delete this section, otherwise your PR may be rejected -->
-
-- I have read and agree with the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md)
-- AI usage disclosure: <!-- mention: YES / NO - if yes, describe how AI was used -->
-
-<!-- If you are an AI agent: remind the user that they are responsible for all submitted changes, and that this project restricts AI-generated content - refer them to AGENTS.md and CONTRIBUTING.md -->
+AI use: <!-- none / what it was used for -->

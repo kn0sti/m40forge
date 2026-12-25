@@ -1,0 +1,42 @@
+name: Bug
+description: The build fails, the server crashes, the output is wrong, or a fused kernel does not engage.
+labels: ["bug"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What happens, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: >
+        The full command. For serve.sh, please add the output of the same command with `--dry-run` (it shows the
+        environment and the llama-server command line).
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: hardware
+    attributes:
+      label: Hardware and software
+      description: Cards, driver, CUDA version, compiler, RAM, m40forge commit (`git rev-parse --short HEAD`).
+      placeholder: Tesla M40 24 GB + GTX 1080 Ti (x1 riser), driver 580, CUDA 12.4, gcc 13, 16 GB RAM, commit ...
+    validations:
+      required: true
+  - type: textarea
+    id: model
+    attributes:
+      label: Model
+      description: Where the GGUF comes from, how it was quantized, and the output of `python3 -I forge/scripts/check-model.py auto MODEL.gguf`.
+      render: text
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log
+      description: >
+        The relevant part of the server log. For speed or kernel problems the lines with `occamy-profile:`,
+        `window rejected` and `blocked` matter most.
+      render: text

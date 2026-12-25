@@ -1,0 +1,72 @@
+# What a machine without a GPU can check: the forge scripts, and a CPU build with the tests of the code m40forge changes.
+# The CUDA kernels are not built or tested here (they need CUDA 12.x and the cards): see docs/m40forge/VALIDATION.md.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scripts:
+    name: forge scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: shellcheck
+        run: |
+          shellcheck --version
+          git ls-files -z 'forge/*.sh' 'forge/*.wrapper' 'scripts/m40/*.sh' |
+            xargs -0 shellcheck -x -P SCRIPTDIR -S warning
+
+      - name: Python syntax
+        run: git ls-files -z 'forge/*.py' 'scripts/m40/*.py' 'scripts/qwen4/*.py' | xargs -0 python3 -m py_compile
+
+      - name: Script tests (stand-in GPUs and models)
+        run: python3 forge/tests/test_forge.py -v
+
+  cpu:
+    name: CPU build and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DGGML_NATIVE=OFF
+          -DGGML_CCACHE=OFF
+          -DLLAMA_OPENSSL=OFF
+          -DLLAMA_BUILD_UI=OFF
+          -DLLAMA_USE_PREBUILT_UI=OFF
+          -DLLAMA_BUILD_TESTS=ON
+
+      - name: Build
+        run: >
+          cmake --build build --target
+          llama-server llama-quantize llama-perplexity llama-gguf-split test-backend-ops
+          test-sampling-candidates test-sampling test-reasoning-budget test-batch-alloc
+          test-llama-archs test-recurrent-state-rollback test-save-load-state
+
+      - name: Test
+        run: >
+          ctest --test-dir build --output-on-failure --no-tests=error --timeout 900 -R
+          '^(test-sampling-candidates|test-sampling|test-reasoning-budget|test-batch-alloc|test-generate-models|test-recurrent-state-rollback|test-save-load-state)$'
+
+      - name: llama-server accepts the flags of every profile
+        run: FORGE_TEST_BIN=build/bin python3 forge/tests/test_forge.py -v ForgeTest.test_llama_server_accepts_profile_flags
