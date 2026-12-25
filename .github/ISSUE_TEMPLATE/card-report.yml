@@ -27,7 +27,7 @@ body:
     id: bench
     attributes:
       label: Benchmark
-      description: The serve.sh command and the full output of `python3 -I forge/bench/bench.py --url http://127.0.0.1:8080`.
+      description: The serve.sh command and the full output of `python3 -I forge/bench/bench.py --url http://127.0.0.1:8080`. Remove API keys first.
       render: text
     validations:
       required: true

@@ -14,7 +14,7 @@ body:
       label: Command
       description: >
         The full command. For serve.sh, please add the output of the same command with `--dry-run` (it shows the
-        environment and the llama-server command line).
+        environment and the llama-server command line). Remove API keys first: this issue is public.
       render: text
     validations:
       required: true
