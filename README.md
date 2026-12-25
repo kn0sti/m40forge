@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="docs/m40forge/img/hero.jpg" alt="m40forge: 35B mixture-of-experts models at over 100 tokens per second on a 2015 Tesla M40 and a GTX 1080 Ti" width="100%">
+  <img src="docs/m40forge/img/hero.jpg" alt="m40forge: fast local MoE LLMs on a 2015 Tesla M40. Qwen3.6-35B-A3B chat 73 to 106 tok/s, Qwen4-35B-A3B 42 to 63.5 tok/s: llamaxwell-35 on the M40 against m40forge on the M40 plus a GTX 1080 Ti" width="100%">
 </p>
 
 # m40forge
 
 **Fast local MoE LLMs on cards from 2015 and 2017.** m40forge runs Qwen3.6-35B-A3B-class models at **110 tok/s** and
-Qwen4-35B-A3B at **63-76 tok/s** on a Tesla M40 24 GB plus a GTX 1080 Ti 11 GB (or on the M40 alone), from one
-llama.cpp build, with model and GPU profiles, a benchmark client and an Ollama hook.
+Qwen4-35B-A3B at **63-76 tok/s** on a Tesla M40 24 GB plus a GTX 1080 Ti 11 GB (or, somewhat slower, on the M40 alone),
+from one llama.cpp build, with model and GPU profiles, a benchmark client and an Ollama hook.
 
 It is a fork of [**llamaxwell-35**](https://github.com/average-user-887/llamaxwell-35) by average-user-887, whose
 hand-written Maxwell kernels are the reason a Tesla M40 can do this at all. m40forge keeps those kernels unchanged on the
@@ -18,10 +18,10 @@ Same machine, same Q4_0 weights, tokens per second, single request:
 
 | | llamaxwell-35 (upstream) | m40forge | What m40forge changed |
 |---|---:|---:|---|
-| **Qwen3.6-35B-A3B, chat sampling**, M40 | 73 | **97** (+33 %) | exact candidate sampling: upstream's fast readback only works for greedy decoding without penalties; with temperature, top_k, top_p and a presence penalty every row of 248k logits went through the CPU sampler. m40forge samples from the top_k + penalty-window candidates, which is exact because penalties only lower logits. Same tokens for a fixed seed. |
+| **Qwen3.6-35B-A3B class, chat sampling**, M40 | 73 | **97** (+33 %) | exact candidate sampling: upstream's fast readback only works for greedy decoding without penalties; with temperature, top_k, top_p and a presence penalty every row of 248k logits went through the CPU sampler. m40forge samples from the top_k + penalty-window candidates, which is exact because penalties only lower logits. Same tokens for a fixed seed. |
 | same, **+ GTX 1080 Ti** | (M40 only) | **106** (+45 %) | the upstream kernels run only on Maxwell (hard-wired to 24 SMs and XMAD). A per-device GPU profile and an sm_61 build let the 1080 Ti run the same fused kernels, with a layer split over a PCIe 1.0 x1 riser. |
-| Qwen3.6-35B-A3B, prefill 7.6k tokens | 540 | **679** (+26 %) | second card: the 1080 Ti does int8 matrix products with native `dp4a` |
-| Qwen3.6-35B-A3B, greedy | 106 | **110** (+4 %) | second card |
+| Qwen3.6-35B-A3B class, prefill 7.6k tokens | 540 | **679** (+26 %) | second card: the 1080 Ti does int8 matrix products with native `dp4a` |
+| Qwen3.6-35B-A3B class, greedy | 106 | **110** (+4 %) | second card |
 | **Qwen4-35B-A3B**, M40 | 42 | **57.3** (+36 %) | R3 merged into the Qwen4 branch, fused Qwen4 MoE (1-4 rows), GDN verify for 2/3/4 tokens, fused hyper-connection kernels (HC_FRONT, HC_UP v3), reduced MTP draft vocabulary |
 | Qwen4-35B-A3B, + GTX 1080 Ti | (M40 only) | **63.5** German / **75.4** code / **76.4** JSON | all of the above on both cards |
 | Packaging | one launcher per model branch, one card | one build for both models, model and GPU profiles, `check-model`, quantize recipes, benchmark client, Ollama wrapper (split GGUFs recognised by inode, mmap forced), check modes, limits analysis | |
@@ -100,6 +100,13 @@ forge/scripts/serve.sh qwen4exp  --model /path/to/qwen4/Qwen4-35B-A3B-Q4_0-00001
 forge/scripts/serve.sh qwen35moe --model /path/to/model-Q4_0.gguf --dry-run        # show environment and command
 ```
 
+`serve.sh` may print `slim MTP draft graph off`. That is one upstream optimisation for `qwen35moe` that checks for a fixed
+model path; our `qwen35moe` figures were measured with it. To switch it on, link your model to that path once:
+
+```bash
+sudo mkdir -p /models && sudo ln -s /path/to/model-Q4_0.gguf /models/occamy-1.0-Q4_0-headq40b-mtp.gguf
+```
+
 Cards are found by name (`nvidia-smi`); set `FORGE_GPU_M40` / `FORGE_GPU_GTX1080TI` to an index or UUID to choose. Any
 `GGML_*` / `LLAMA_*` switch in your environment overrides the profile, e.g. `GGML_CUDA_OCCAMY_MOE_Q4=0` for an A/B run.
 
@@ -162,12 +169,18 @@ forge/gpus/            GPU profiles: Tesla M40, GTX 1080 Ti
 forge/scripts/         build.sh, serve.sh, quantize.sh, check-model.py
 forge/bench/           bench.py
 forge/integration/     Ollama wrapper template
+forge/tests/           tests of the scripts, no GPU needed
 scripts/m40/           fat build, SASS diff, greedy/log-prob compare, shortened test model
 scripts/qwen4/         upstream Qwen4 scripts, draft_vocab.py
 docs/m40forge/         RESULTS, HOW-IT-WORKS, KERNELS, LIMITS, VALIDATION, ADDING-A-MODEL, ROADMAP
 docs/upstream/         the llamaxwell-35 README at the fork point
 ggml/src/ggml-cuda/    the kernels (occamy-*.cu, fattn-occamy*.cu, ...)
 ```
+
+## Contributing
+
+Results from other cards are especially welcome: see [CONTRIBUTING.md](CONTRIBUTING.md). Changes per version are in
+[CHANGELOG.md](CHANGELOG.md), security notes in [SECURITY.md](SECURITY.md).
 
 ## Credits
 

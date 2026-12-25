@@ -9,8 +9,9 @@ m40forge is a fork. This file says what comes from where. All of it is under the
 | Qwen4 model support (`qwen4exp`) | backport of upstream llama.cpp PR 33626, done in llamaxwell-35 | MIT |
 | GpuProfile (`occamy-profile.*`), Pascal port, two-card split, exact sampling (`common/sampling.*`, `src/llama-sampler.*`, `tests/test-sampling-candidates.cpp`), Qwen4 MoE window and `moe_qn`, GDN T2/T4 for Qwen4, HC_FRONT (`occamy-hcfront.*`), HC_UP v2/v3, reduced MTP draft head, `scripts/m40/`, `scripts/qwen4/draft_vocab.py`, `forge/`, `docs/m40forge/` | the m40forge contributors | MIT |
 
-All m40forge changes are one commit on top of the two upstream branches (`main` and `qwen4-perf-rc-20261211`), so
-`git diff` against them shows every change. [docs/m40forge/KERNELS.md](docs/m40forge/KERNELS.md) lists kernels and switches by author.
+The m40forge changes start with one merge commit (`1ceef21`) on top of the two upstream branches (`main` at `14040bb` and
+`qwen4-perf-rc-20261211` at `d71e2ce`), so `git diff 14040bb` and `git diff d71e2ce` show every change.
+[docs/m40forge/KERNELS.md](docs/m40forge/KERNELS.md) lists kernels and switches by author.
 
 ## Ideas taken from others
 

@@ -5,7 +5,7 @@ pass 100 tok/s on a Tesla M40 + GTX 1080 Ti; Qwen4-35B-A3B does not, and more ke
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/qwen4-limits-dark.png">
-  <img alt="Qwen4-35B-A3B on Tesla M40 + GTX 1080 Ti: kernel time of a 4-token verify step against a single-token step, and where the decode time per token goes" src="img/qwen4-limits-light.png">
+  <img alt="Qwen4-35B-A3B on the Tesla M40: kernel time per layer of a 4-token verify step against a single-token step, for the MoE, GDN and HC front kernels" src="img/qwen4-limits-light.png">
 </picture>
 
 ## The hardware floor
@@ -68,7 +68,7 @@ class reaches 110 on the same cards because it moves fewer bytes per token and h
 | One slot | CUDA graphs and the compact readback need `-np 1`; the profiles use one slot (`serve.sh --slots N` turns the graphs off). |
 | Sampling vs. greedy | With chat sampling the full logits still come back to the host every step (about 2 MB); greedy keeps a 16-byte readback. This is part of the remaining gap between 97 and 104 (M40) or 106 and 110 (two cards). |
 | Second card on x1 | Fine for decode (8-32 KB per token). Qwen4 prefill sends 64 MB per 2048-token ubatch over the riser (about 0.26 s at PCIe 1.0 x1). |
-| Draft graph path guard | The slim MTP draft graph of the upstream code (`LLAMA_MTP_LAST_QUERY`) only engages when the model is passed under one hard-coded path; `serve.sh` handles it with a symlink, see the qwen35moe profile. |
+| Draft graph path guard | The slim MTP draft graph of the upstream code (`LLAMA_MTP_LAST_QUERY`) only engages when the model is passed under one hard-coded path. `serve.sh` uses that path if you create it as a symlink to your GGUF, see the [Quickstart](../../README.md#quickstart) and the qwen35moe profile. |
 | Host memory | Qwen4's engram table (11.5 GB) is memory-mapped; with 16 GB RAM it is read from disk on demand. Keep it on an SSD. |
 | Long Qwen4 prompts | Upstream known issue: prompts longer than two ubatches can give different greedy output per request (MoE fusion group + graph reordering); see [docs/qwen4/README.md](../qwen4/README.md). |
 | Toolchain | CUDA 12.x only: CUDA 13 dropped sm_52 and sm_61. With CUDA 12.4, gcc <= 13. |
