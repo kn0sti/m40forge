@@ -87,7 +87,8 @@ Order and shares:
 - **What it buys**: time per token is roughly the sum over cards of (bytes on that card / bandwidth of that card) plus
   fixed costs. Moving 35-40 % of the bytes to a card with about 1.5x the bandwidth saves 10-20 % of the bandwidth time;
   the fixed costs (kernel launches, the MTP draft step, the head) stay. Measured: +6 % greedy for qwen35moe, +11 %
-  (German prose) to +14 % (code) for Qwen4. Prefill gains more (+26 % for qwen35moe): the 1080 Ti does int8 matrix products natively with `dp4a`.
+  (German prose) to +14 % (code) for Qwen4. Prefill gains more (+21 % for qwen35moe, +26 % before the Qwen4 merge): the
+  1080 Ti does int8 matrix products natively with `dp4a`.
 
 ## Exact sampling
 

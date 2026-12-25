@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/m40forge/img/hero.jpg" alt="m40forge: fast local MoE LLMs on a 2015 Tesla M40. Qwen3.6-35B-A3B chat 73 to 106 tok/s, Qwen4-35B-A3B 42 to 63.5 tok/s: llamaxwell-35 on the M40 against m40forge on the M40 plus a GTX 1080 Ti" width="100%">
+  <img src="docs/m40forge/img/hero.jpg" alt="m40forge: fast local MoE LLMs on a 2015 Tesla M40. Qwen3.6-35B-A3B class, chat 73 to 106 tok/s, Qwen4-35B-A3B 42 to 63.5 tok/s: llamaxwell-35 on the M40 against m40forge on the M40 plus a GTX 1080 Ti. On the M40 alone: +33 % and +36 %" width="100%">
 </p>
 
 # m40forge
@@ -20,7 +20,7 @@ Same machine, same Q4_0 weights, tokens per second, single request:
 |---|---:|---:|---|
 | **Qwen3.6-35B-A3B class, chat sampling**, M40 | 73 | **97** (+33 %) | exact candidate sampling: upstream's fast readback only works for greedy decoding without penalties; with temperature, top_k, top_p and a presence penalty every row of 248k logits went through the CPU sampler. m40forge samples from the top_k + penalty-window candidates, which is exact because penalties only lower logits. Same tokens for a fixed seed. |
 | same, **+ GTX 1080 Ti** | (M40 only) | **106** (+45 %) | the upstream kernels run only on Maxwell (hard-wired to 24 SMs and XMAD). A per-device GPU profile and an sm_61 build let the 1080 Ti run the same fused kernels, with a layer split over a PCIe 1.0 x1 riser. |
-| Qwen3.6-35B-A3B class, prefill 7.6k tokens | 540 | **679** (+26 %) | second card: the 1080 Ti does int8 matrix products with native `dp4a` |
+| Qwen3.6-35B-A3B class, prefill 7.6k tokens | 540 | **655** (+21 %); 679 (+26 %) in an earlier build without the Qwen4 code | second card: the 1080 Ti does int8 matrix products with native `dp4a` |
 | Qwen3.6-35B-A3B class, greedy | 106 | **110** (+4 %) | second card |
 | **Qwen4-35B-A3B**, M40 | 42 | **57.3** (+36 %) | R3 merged into the Qwen4 branch, fused Qwen4 MoE (1-4 rows), GDN verify for 2/3/4 tokens, fused hyper-connection kernels (HC_FRONT, HC_UP v3), reduced MTP draft vocabulary |
 | Qwen4-35B-A3B, + GTX 1080 Ti | (M40 only) | **63.5** German / **75.4** code / **76.4** JSON | all of the above on both cards |
@@ -32,7 +32,7 @@ Same machine, same Q4_0 weights, tokens per second, single request:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/m40forge/img/speed-dark.png">
-  <img alt="Decode speed in tokens per second: Qwen3.6-35B-A3B with chat sampling, Qwen3.6-35B-A3B greedy, Qwen4-35B-A3B German prose; stock Ollama, llamaxwell-35 and m40forge on one and two cards" src="docs/m40forge/img/speed-light.png">
+  <img alt="Decode speed in tokens per second: Qwen3.6-35B-A3B class with chat sampling and greedy, Qwen4-35B-A3B German prose; stock Ollama, llamaxwell-35 and m40forge on one and two cards" src="docs/m40forge/img/speed-light.png">
 </picture>
 
 ## Results
@@ -47,7 +47,10 @@ request, MTP with one draft token. Method, more rows and the numerics checks: [d
 | stock Ollama 0.40.22, both cards, IQ4_XS | 46 (Ollama's defaults) | | 305 |
 | llamaxwell-35, M40 | 106 | 73 | 540 |
 | m40forge, M40 | 104 | 97 | 540 |
-| **m40forge, GTX 1080 Ti + M40** | **110** | **106** | **679** |
+| **m40forge, GTX 1080 Ti + M40** | **110** | **106** | **655** (1) |
+
+(1) Measured with a build that carries the Qwen4 code, like this repository. The two-card build before that merge read
+679 tok/s.
 
 **Qwen4-35B-A3B** (`qwen4exp`), Q4_0 head-q40 from Q8_0, engram table memory-mapped from SSD:
 
@@ -101,7 +104,8 @@ forge/scripts/serve.sh qwen35moe --model /path/to/model-Q4_0.gguf --dry-run     
 ```
 
 `serve.sh` may print `slim MTP draft graph off`. That is one upstream optimisation for `qwen35moe` that checks for a fixed
-model path; our `qwen35moe` figures were measured with it. To switch it on, link your model to that path once:
+model path. It is optional and small, about 1 % in our runs (86 -> 87 tok/s greedy on the M40, early build), and our
+`qwen35moe` figures include it. To switch it on, link your model to that path once:
 
 ```bash
 sudo mkdir -p /models && sudo ln -s /path/to/model-Q4_0.gguf /models/occamy-1.0-Q4_0-headq40b-mtp.gguf

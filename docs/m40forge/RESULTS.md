@@ -11,7 +11,7 @@ m40forge, the table says what it is. Nothing here was measured on other hardware
 | GPU 1 | NVIDIA Tesla M40 24 GB (Maxwell, sm_52), PCIe x16 slot |
 | CPU / RAM | Intel Core i5-4590, 16 GB DDR3 |
 | Software | NVIDIA driver 580, CUDA 12.4, gcc 13, Linux |
-| Build | `forge/scripts/build.sh` (`52-real;61-real`, `GGML_SCHED_MAX_COPIES=1`), one build for both models |
+| Build | `forge/scripts/build.sh` (`52-real;61-real`, `GGML_SCHED_MAX_COPIES=1`). One build serves both models; which `qwen35moe` rows are older: note (2) |
 
 ## Method
 
@@ -41,10 +41,13 @@ requantized from Q6_K). MTP 1. Decode figures use the `prose_de` prompt.
 | Ollama 0.40.22, stock runner, both cards | IQ4_XS | 46 (1) | | 305 |
 | llamaxwell-35 (upstream R3 kernels), M40 | Q4_0 | 106 | 73 | 540 |
 | **m40forge, M40** | Q4_0 | 104 | **97** | 540 |
-| **m40forge, GTX 1080 Ti + M40** | Q4_0 | **110** | **106** | **679** |
+| **m40forge, GTX 1080 Ti + M40** | Q4_0 | **110** | **106** | **655** (2) |
 
 (1) Ollama's own decode figure with its default settings for the model; IQ4_XS is the quantization the model was
 served with there.
+
+(2) The other m40forge figures in this table were measured before the Qwen4 code was merged in; prefill was 679 tok/s then.
+A build that also carries the Qwen4 code, like this repository, gave 110.7 greedy and 655 prefill.
 
 What the rows show:
 
@@ -53,14 +56,13 @@ What the rows show:
 - **Chat sampling 73 -> 97 on the same card (+33 %)**: upstream's compact argmax readback only applies to greedy
   decoding without penalties; with penalties every row of 248,320 logits went through the CPU sampler. m40forge's exact
   candidate path (see [HOW-IT-WORKS.md](HOW-IT-WORKS.md#exact-sampling)) gives the same tokens for a fixed seed.
-- **Second card: 104 -> 110 greedy (+6 %), 97 -> 106 with sampling (+9 %), 540 -> 679 prefill (+26 %)**: the GTX 1080
-  Ti takes the front 35 % of the layers with its own sm_61 build of the fused kernels.
-- Against stock Ollama on both cards: 2.4x decode and 2.2x prefill with both cards (2.3x and 1.8x with m40forge on the
+- **Second card: 104 -> 110 greedy (+6 %), 97 -> 106 with sampling (+9 %), 540 -> 655 prefill (+21 %; 679, +26 %, before
+  the Qwen4 merge)**: the GTX 1080 Ti takes the front 35 % of the layers with its own sm_61 build of the fused kernels.
+- Against stock Ollama on both cards: 2.4x decode and 2.1x prefill with both cards (2.3x and 1.8x with m40forge on the
   M40 alone).
 
 Quality: no measurable quality loss on our test sets, neither from Q4_0 vs. IQ4_XS nor from two cards vs. one (the
-M40 path is bit-identical anyway). The same build serves this model at 110.7 greedy / 655 prefill when it also carries
-the Qwen4 code, so one build covers both models.
+M40 path is bit-identical anyway).
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 

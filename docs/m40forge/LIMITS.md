@@ -26,10 +26,12 @@ Two consequences:
 
 ## Qwen4-35B-A3B: why not 100 tok/s
 
-Serial decode (no MTP) moves about 2.29 GB per token. With 60 % of it on the M40 and 40 % on the GTX 1080 Ti, the
-bandwidth alone takes about 9.7 ms; the ~900 launches add their fixed cost. That puts the realistic ceiling for serial
-decode around 75 tok/s; m40forge reaches 57-58. Beyond that only speculative decoding helps, and that is where the
-model itself sets the limit.
+Serial decode (no MTP) moves about 2.29 GB per token, 60 % of it on the M40 and 40 % on the GTX 1080 Ti. With the
+large-buffer bandwidths above, reading alone takes 1.37 GB / 260 GB/s + 0.92 GB / 387 GB/s = 7.7 ms, and ~900 launches at
+about 3 us add 2.7 ms: a floor of about 10.4 ms per token, or 96 tok/s. (The 2.26 MB column already contains the launch
+cost and leads to the same floor, 10.3 ms.) Real kernels also compute and wait for each other, so our estimate for a
+realistic serial ceiling is around 75 tok/s; m40forge reaches 57-58. Beyond that only speculative decoding helps, and that
+is where the model itself sets the limit.
 
 Kernel time of a 4-token verify step (3 MTP drafts) against a single-token step, measured on the M40 with every fused
 kernel on:
