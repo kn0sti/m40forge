@@ -26,10 +26,11 @@ Tesla M40 24 GB + GTX 1080 Ti 11 GB, driver 580, CUDA 12.4, gcc 13.
 | M40 output of the fat build vs. the upstream sm_52 build (greedy, Qwen3.6 class) | bit-identical |
 | SASS of the R3 kernels after merging R3 into the Qwen4 tree | identical to the R3 build (sm_52 and sm_61) |
 | Qwen4 MoE window, 1-2 rows (`GGML_CUDA_OCCAMY_MOE_Q4_CHECK`) | fused closer to the FP64 reference than the stock path in 479/479 rows; two-row kernel bitwise equal to per-row `moe_v3` |
-| Qwen4 MoE window, 3-4 rows (`moe_qn`, same check) | fused closer to FP64 in 721/721 rows (fused rms rel 7e-6 vs. stock 2.8e-2); every row bitwise equal to per-row `moe_v3` |
+| Qwen4 MoE window, 3-4 rows (`moe_qn`, same check) | fused closer to FP64 in 721/721 rows (fused rms rel 7e-6 vs. stock 2.8e-2); bitwise equal to per-row `moe_v3` in all 644 rows compared |
 | Qwen4 GDN verify window, 3-4 tokens (`GGML_CUDA_OCCAMY_GDN_T4_CHECK`) | bitwise equal to the chain of single-token launches in 540 windows |
 | Exact sampling (`test-sampling-candidates`, 300 configurations) | candidate path bitwise equal to the full path; end-to-end text identical with a fixed seed |
-| Two cards vs. M40 alone, own test sets | no measurable quality loss |
+| Two cards vs. M40 alone, own 54-task set, run twice | 99/108 vs. 100/108 ([RESULTS.md](RESULTS.md#quality)) |
+| Perplexity and KLD (2.3, 3.2, 4.3) | procedure only, no result published yet |
 
 ---
 
@@ -107,8 +108,7 @@ Default targets: `llama-server llama-quantize llama-perplexity test-backend-ops 
 llama-gguf-split` (`--targets` changes them; a test the checkout does not have is skipped with `note:`). A tree that
 contains `qwen4exp` is built without SLIM (`slim=OFF` in the first line): Qwen4 needs the q8_0 FA and non-Q4_0 MMQ
 instances. Expected for C: `ELF images per arch` lists `sm_52` and `sm_61`, `test-sampling-candidates: OK (configs
-300, ... all identical)`, no `FAIL`. `grep GGML_SCHED_MAX_COPIES build-fat/CMakeCache.txt` must show `1`. C takes
-roughly twice as long as an sm_52-only build.
+300, ... all identical)`, no `FAIL`. `grep GGML_SCHED_MAX_COPIES build-fat/CMakeCache.txt` must show `1`.
 
 Registers decide whether the fast paths are admitted on sm_61:
 
@@ -388,5 +388,5 @@ split-K partials in a fixed order, so its result is deterministic.
 - `q2_r2_stride` of the sparse FA needs `nsplit == 12` (the M6000 table); on 28 SMs nsplit is 14, so that special
   path stays off on the 1080 Ti while the general sparse FA runs.
 - Diagnostic counters (`r3_engaged_*`, `q2_*`, `q4_engaged_*`) and check budgets are per process, not per card.
-- HC_UP has no check mode; its release on sm_61 rests on A/B runs and KLD.
+- HC_UP has no check mode; its release on sm_61 rests on A/B runs, no KLD result is published.
 - A fused-MoE case in `test-backend-ops` is still missing.

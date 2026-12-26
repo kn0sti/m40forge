@@ -3,6 +3,34 @@
 Versions of m40forge. Speeds are in tokens per second on one Tesla M40 24 GB and one GTX 1080 Ti 11 GB; method and test
 machine are in [docs/m40forge/RESULTS.md](docs/m40forge/RESULTS.md).
 
+## Unreleased
+
+Documentation and setup scripts only; no kernel or runtime code changed.
+
+### Corrected statements
+
+- **Qwen4 prefill on two cards is up to 390**, not up to 488: the 488 was measured with MTP off.
+- **Stock Ollama on Qwen4**: 39-43 with one MTP draft. The 31 given before was Ollama's default of 4 drafts. m40forge is
+  about 1.5x as fast, not 2.0x.
+- **Stock Ollama on the Qwen3.6 class** (46) did not run with Ollama's defaults, but at temperature 0 with one draft and the
+  model's presence penalty. The same request gives 107-108 here (2.3x), with another quantization.
+- Greedy on the M40 alone is 103 (median of three runs), not 104.
+- The `qwen35moe` profile uses an approximate attention above 8,192 tokens of context, taken over from upstream. README,
+  LIMITS and HOW-IT-WORKS now say so.
+- "Qwen4 will not reach 100" is our expectation, not a proof; [LIMITS.md](docs/m40forge/LIMITS.md) separates measured values from
+  estimates.
+- RESULTS lists every single run, the size of the quality tests, and what was not measured.
+
+### Setup
+
+- README: what you need before you start, model files that contain the MTP layer, a first request, common messages. New
+  [FAQ](docs/m40forge/FAQ.md).
+- `check-model.py`: a missing MTP layer is reported as what it is (the server will not start); new `--source` check before
+  quantizing, which `quantize.sh` also runs; no more advice to requantize when that does not help.
+- `build.sh`: picks a gcc that fits the CUDA version, checks cmake and g++ first.
+- `serve.sh`: warns if the weights do not fit on the M40. The Ollama wrapper says so when it falls back to Ollama's binary.
+- `bench.py`: clear messages for a missing server or prefill text; finds the license text on Arch Linux.
+
 ## v0.1.0 (December 2026)
 
 First version. Based on llama.cpp b11552 and llamaxwell-35 (`main` at `14040bb`, which is R3 v5 plus 12 later commits, and

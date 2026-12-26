@@ -2,6 +2,14 @@
 
 Open work, roughly in order of value per effort. Nothing here is promised; estimates are marked as such.
 
+## Measurements that are missing
+
+- The tagged release build, a public GGUF, and a stock llama.cpp run with the same Q4_0 file.
+- Decode speed at 8k, 16k and 32k context, with and without the approximate attention
+  ([LIMITS.md](LIMITS.md#other-limits)), and its effect on answers.
+- Perplexity or KLD of the Q4_0 recipe and of the kernels ([VALIDATION.md](VALIDATION.md)).
+- Qwen4 with an external MTP draft model.
+
 ## Correctness and tooling
 
 - **Fused-MoE case in `test-backend-ops`** (1 and 2 rows, shared expert Q4_0 and Q8_0, HC and non-HC), so the MoE
@@ -18,7 +26,7 @@ Open work, roughly in order of value per effort. Nothing here is promised; estim
 - **GDN T4 reads its weights once per window** instead of once per token pair: estimated 2.7x -> about 1.4x for a
   4-token verify, worth a few tok/s on Qwen4 code with 2-3 drafts.
 - **Sampling on the GPU**: penalties, top-k and the candidate collection on the device, read back only the candidates.
-  Would close most of the gap between chat sampling and greedy (97 vs. 104 on the M40).
+  Would close most of the gap between chat sampling and greedy (97 vs. 103 on the M40).
 - **Split by measured time per layer**, not by memory share; let `serve.sh` pick the split from a short calibration
   run.
 - **Prefill on sm_61**: compact expert tiles and routing helpers (`mmq_compact`, `route8`) for `dp4a`; `dp4a` variants
