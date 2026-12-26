@@ -3,8 +3,8 @@
 #
 #   forge/scripts/build.sh [--m40-only] [build-fat.sh options] [-- extra cmake args]
 #
-# Requirements: Linux x86_64, CUDA 12.x (CUDA 13 dropped Maxwell and Pascal), a host compiler nvcc accepts (gcc <= 13
-# for CUDA 12.4, the measured setup), cmake >= 3.18, python3 for the post-build checks.
+# Requirements: Linux x86_64, CUDA 12.x (CUDA 13 dropped Maxwell and Pascal), a host compiler nvcc accepts (gcc <= 12 for
+# CUDA 12.0-12.3, <= 13 for 12.4-12.6, <= 14 from 12.8; measured: 12.4 with gcc 13), cmake >= 3.18, python3.
 # This is a thin wrapper around scripts/m40/build-fat.sh, which does the work and writes <build>/m40-check/ (ELF list,
 # register use of the persistent kernels, per-arch SASS); see docs/m40forge/VALIDATION.md.
 set -Eeuo pipefail
@@ -36,18 +36,28 @@ case "$cuda_ver" in
 esac
 export NVCC
 
-# host compiler: prefer gcc-13, then gcc-12, then gcc; nvcc of CUDA 12.4 rejects gcc 14
+command -v cmake >/dev/null 2>&1 || forge_die "cmake not found; install cmake >= 3.18"
+cmake_ver=$(cmake --version | sed -n '1s/[^0-9]*\([0-9][0-9.]*\).*/\1/p')
+[[ "$(printf '%s\n' 3.18 "$cmake_ver" | sort -V | head -n1)" == 3.18 ]] || forge_die "cmake $cmake_ver is too old, >= 3.18 needed"
+
+# host compiler: the newest gcc this nvcc accepts (host compiler table of the CUDA installation guide), at most the tested 13
+case "$cuda_ver" in
+    12.[0-3])  gcc_max=12 candidates="gcc-12 gcc-11 gcc" ;;
+    12.[4-7])  gcc_max=13 candidates="gcc-13 gcc-12 gcc" ;;
+    *)         gcc_max=14 candidates="gcc-13 gcc-14 gcc-12 gcc" ;;
+esac
 if [[ -z "${CC:-}" ]]; then
-    for c in gcc-13 gcc-12 gcc; do
+    for c in $candidates; do
         if command -v "$c" >/dev/null 2>&1; then CC=$c; break; fi
     done
     [[ -n "${CC:-}" ]] || forge_die "no gcc found"
 fi
 CXX=${CXX:-${CC/gcc/g++}}
 export CC CXX
+command -v "$CXX" >/dev/null 2>&1 || forge_die "$CC found, but not $CXX: install the C++ compiler too"
 gcc_major=$("$CC" -dumpversion 2>/dev/null | cut -d. -f1)
-if [[ "${gcc_major:-0}" -gt 13 && "${FORGE_ALLOW_NEWER_GCC:-0}" != 1 ]]; then
-    forge_die "$CC is gcc $gcc_major; CUDA 12.4 needs gcc <= 13 (install gcc-13, or set FORGE_ALLOW_NEWER_GCC=1 with CUDA >= 12.8)"
+if [[ "${gcc_major:-0}" -gt "$gcc_max" && "${FORGE_ALLOW_NEWER_GCC:-0}" != 1 ]]; then
+    forge_die "$CC is gcc $gcc_major; CUDA $cuda_ver accepts gcc <= $gcc_max (install gcc-$gcc_max and g++-$gcc_max, or set FORGE_ALLOW_NEWER_GCC=1 to try)"
 fi
 
 forge_note "CUDA $cuda_ver, $CC (gcc $gcc_major), arch $ARCH"

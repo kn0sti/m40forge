@@ -24,12 +24,13 @@ Usage: $(basename "$0") MODEL --model PATH [options] [-- extra llama-server args
   --port N              listen port (default 8080)
   --ctx N               context size (default from the profile)
   --slots N             parallel slots -np (default from the profile; CUDA graphs need 1)
-  --mtp N               MTP drafts per step, 0 = off (default from the profile)
+  --mtp N               MTP drafts per step, 0 = off (default from the profile; needs a GGUF with the MTP layer)
   --split A,B           layer shares GTX 1080 Ti,M40 for two cards (default from the profile)
   --draft-vocab FILE    reduced MTP draft head token list (profiles with FORGE_DRAFT_VOCAB_NAME)
   --ollama              Ollama mode: the arguments after -- are Ollama's llama-server arguments (with the model
                         path already pointing at PATH); only the profile flags, split and MTP flags are appended
-  --dry-run             print the environment and the command instead of starting
+  --dry-run             print the environment and the command instead of starting (needs the model file; without the
+                        cards set FORGE_GPU_M40=0)
   -h, --help            this text
 
 GPU selection: CUDA devices are found by name with nvidia-smi. Set FORGE_GPU_M40 / FORGE_GPU_GTX1080TI to an index
@@ -115,6 +116,14 @@ case "$GPUS" in
     *) forge_die "--gpus must be auto, m40 or m40+1080ti" ;;
 esac
 
+# weights on the M40 against its free memory: catches the 12 GB M40 and a card that is already in use. A warning only.
+if [[ "$TWO" == 1 ]]; then share=$((10#${SPLIT#*,})) sum=$((10#${SPLIT%,*} + 10#${SPLIT#*,})); else share=1 sum=1; fi
+m40_free=$(forge_gpu_free "$M40_ID" || true)
+need=$(($(stat -L -c %s "$MODEL_PATH") / 1048576 * share / (sum > 0 ? sum : 1)))
+if [[ -n "$m40_free" && "$m40_free" -lt "$need" ]]; then
+    forge_note "warning: the M40 has $m40_free MiB free, its share of the weights alone is about $need MiB (the 12 GB M40 is too small)"
+fi
+
 forge_load "$(forge_profile_path gpus m40)"
 SPLIT_ARGS=()
 export CUDA_DEVICE_ORDER=PCI_BUS_ID
@@ -146,7 +155,7 @@ if [[ -n "${FORGE_MODEL_PATH_ALIAS:-}" ]]; then
     if [[ -e "$FORGE_MODEL_PATH_ALIAS" && "$(readlink -f "$FORGE_MODEL_PATH_ALIAS")" == "$(readlink -f "$MODEL_PATH")" ]]; then
         RUN_PATH=$FORGE_MODEL_PATH_ALIAS
     elif [[ "$MTP" != 0 ]]; then
-        forge_note "slim MTP draft graph off: it needs the model at $FORGE_MODEL_PATH_ALIAS (symlink to your GGUF)"
+        forge_note "slim MTP draft graph off (optional, about 1 %; see docs/m40forge/LIMITS.md)"
     fi
 fi
 

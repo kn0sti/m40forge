@@ -58,6 +58,9 @@ if [[ "$DRY" == 1 ]]; then
     exit 0
 fi
 [[ -x "$BIN/llama-quantize" ]] || forge_die "no llama-quantize in $BIN (build first or pass --bin)"
+# shapes and MTP layer of the source: better to know before the long part
+python3 -I "$FORGE_ROOT/forge/scripts/check-model.py" --source "$MODEL_PROFILE" "$SRC" >&2 ||
+    forge_note "warning: the source does not match the profile (see above); quantizing anyway"
 mkdir -p "$(dirname -- "$DST")"
 export LD_LIBRARY_PATH="$BIN${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 "${CMD[@]}"

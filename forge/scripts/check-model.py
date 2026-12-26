@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 """Check a GGUF against an m40forge model profile (stdlib only, reads headers only).
 
-    python3 -I forge/scripts/check-model.py MODEL|auto PATH.gguf
+    python3 -I forge/scripts/check-model.py [--source] MODEL|auto PATH.gguf
 
 MODEL is a profile from forge/models (or `auto`: pick the profile whose FORGE_ARCH equals general.architecture).
 For split models pass the first shard; the other shards are read from the same directory.
+--source: PATH is a file you want to quantize. Checks the shapes and the MTP layer, not the tensor types.
 
 The profile lists the hyperparameters (FORGE_CHECK_KV), the vocabulary size (FORGE_CHECK_VOCAB) and the tensor types
-(FORGE_CHECK_TYPES) the fused kernels are written for. A mismatch does not stop llama-server: the kernel matchers reject
-those windows and the stock llama.cpp kernels run instead, so the model works but slower. Exit code 0 = all checks pass.
+(FORGE_CHECK_TYPES) the fused kernels are written for. Other shapes or types do not stop llama-server: the kernel
+matchers reject those windows and the stock llama.cpp kernels run instead, so the model works but slower. A missing MTP
+layer does stop it, because the profiles start with MTP on (serve.sh --mtp 0 turns it off).
+Exit code 0 = all checks pass.
 """
 import os
 import re
@@ -103,10 +106,12 @@ def load_profile(name):
 
 
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] in ('-h', '--help'):
+    args = [a for a in sys.argv[1:] if a != '--source']
+    source = len(args) < len(sys.argv) - 1
+    if len(args) != 2 or args[0] in ('-h', '--help'):
         print(__doc__.strip())
         return 2
-    want, path = sys.argv[1], sys.argv[2]
+    want, path = args
     kv, tensors = {}, []
     files = shards(path)
     for p in files:
@@ -127,7 +132,7 @@ def main():
     prof = load_profile(want)
     print(f'{path}: arch {arch}, {len(files)} file(s), {len(tensors)} tensors -> profile {want} ({prof.get("FORGE_TITLE", "")})')
 
-    bad = 0
+    bad, bad_types, no_mtp = 0, 0, False
 
     def report(ok, text):
         nonlocal bad
@@ -139,7 +144,10 @@ def main():
     for item in prof.get('FORGE_CHECK_KV', '').split():
         key, exp = item.split('=', 1)
         got = kv.get(f'{arch}.{key}')
-        if got is None:
+        if key == 'nextn_predict_layers' and not got:
+            no_mtp = True
+            report(False, f'no MTP layer in this file ({arch}.{key} {"missing" if got is None else "= 0"})')
+        elif got is None:
             report(False, f'{arch}.{key} missing (kernels expect {exp})')
         else:
             report(str(got) == exp, f'{arch}.{key} = {got}' + ('' if str(got) == exp else f' (kernels expect {exp})'))
@@ -149,23 +157,37 @@ def main():
         exp = prof['FORGE_CHECK_VOCAB']
         report(str(n) == exp, f'vocabulary {n} tokens' + ('' if str(n) == exp else
                                                          f' (row-packed head and compact readback expect {exp})'))
-    for rule in prof.get('FORGE_CHECK_TYPES', '').split():
+    for rule in [] if source else prof.get('FORGE_CHECK_TYPES', '').split():
         pat, exp = rule.rsplit('=', 1)
         rx = re.compile(pat)
         hit = [(n, t) for n, _, t in tensors if rx.fullmatch(n)]
         if not hit:
+            bad_types += 1
             report(False, f'{pat}: no tensor matches')
             continue
         wrong = [(n, t) for n, t in hit if t != exp]
         if wrong:
+            bad_types += 1
             kinds = sorted({t for _, t in wrong})
             report(False, f'{pat}: {len(wrong)}/{len(hit)} tensors not {exp} ({", ".join(kinds)}), e.g. {wrong[0][0]}')
         else:
             report(True, f'{pat}: {len(hit)} tensors {exp}')
+    mtp = f'blk.{kv.get(f"{arch}.block_count", 41) - 1}.ffn_gate_inp.weight'
+    router = next((t for n, _, t in tensors if n == mtp), 'F32')
+    if not source and not no_mtp and router != 'F32':
+        print(f'  [--] {mtp} is {router}, usual in public GGUFs: the MoE block of the MTP draft step runs on stock '
+              'kernels. Nothing to do.')
     if bad:
-        print(f'{bad} check(s) differ: the matching fused windows fall back to stock kernels. '
-              f'Requantize with forge/scripts/quantize.sh {want} for the full speed.')
-    else:
+        print(f'{bad} check(s) differ.')
+    if no_mtp:
+        print('No MTP layer: llama-server exits at start ("failed to create MTP context") unless you pass --mtp 0 to '
+              'serve.sh, which is slower. Requantizing does not add the layer: get a GGUF that has it (see the README).')
+    if bad_types:
+        print(f'Tensor types: those windows run on stock kernels. forge/scripts/quantize.sh {want} gives the types the '
+              'fused kernels need.')
+    if bad - bad_types - no_mtp:
+        print('Shapes: the fused kernels do not fit this model, it runs on stock kernels (docs/m40forge/ADDING-A-MODEL.md).')
+    if not bad:
         print('all checks pass')
     return 1 if bad else 0
 

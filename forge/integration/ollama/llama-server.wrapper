@@ -18,8 +18,12 @@
 # passes a temporary .ollama-split-*/model-00001-of-*.gguf link; it matches the registered first shard by inode and the
 # wrapper hands llama-server the registered path, so the other shards are found next to it.
 #
-# Mmap: profiles that keep large tables on the CPU (qwen4exp: the engram table) force --load-mode mmap themselves.
-# Logs: llama-server output goes to Ollama's log (journalctl -u ollama); serve.sh prints one "m40forge:" line per start.
+# Permissions: the user that runs Ollama (often "ollama") needs read access to the checkout, the build and the model files.
+# A checkout below /home usually fails; /opt/m40forge works.
+# Logs: llama-server output goes to Ollama's log (journalctl -u ollama). Load a registered model and look for the line
+# "m40forge: <model> on <cards>". Without it, Ollama's own binary is running.
+# MTP: "--mtp 0" in the config does not switch MTP off, because Ollama passes its own --spec-type for models with an MTP
+# layer. Set "PARAMETER draft_num_predict 0" in the Modelfile as well.
 
 CONF=${M40FORGE_OLLAMA_CONF:-/etc/m40forge/ollama.conf}
 SELF_DIR=$(dirname "$0")
@@ -49,7 +53,11 @@ if [ -r "$CONF" ]; then
             [ "$kind" = model ] || continue
             path=${path%"$CR"} opts=${opts%"$CR"}
             [ "$(fileid "$path")" = "$AID" ] || continue
-            [ -n "$FORGE_ROOT" ] && [ -x "$FORGE_ROOT/forge/scripts/serve.sh" ] || break
+            if [ -z "$FORGE_ROOT" ] || [ ! -x "$FORGE_ROOT/forge/scripts/serve.sh" ]; then
+                echo "m40forge: $path is registered, but user $(id -un) cannot run ${FORGE_ROOT:-FORGE_ROOT (not set)}/forge/scripts/serve.sh:" \
+                     "using Ollama's own llama-server" >&2
+                break
+            fi
             # replace Ollama's path of the model by the registered path, keep every other argument
             n=$#
             for x in "$@"; do

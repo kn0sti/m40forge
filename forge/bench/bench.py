@@ -19,6 +19,7 @@ import random
 import statistics
 import sys
 import time
+import urllib.error
 import urllib.request
 
 PROMPTS = {
@@ -32,14 +33,20 @@ PROMPTS = {
     'prose_en': 'Explain in about 250 words how a refrigerator works.',
 }
 SAMPLING = {'temperature': 0.6, 'top_k': 20, 'top_p': 0.95, 'min_p': 0.0, 'presence_penalty': 1.0}
-PREFILL_FILES = ['/usr/share/common-licenses/GPL-3', '/usr/share/licenses/common/GPL3/license.txt']
+PREFILL_FILES = ['/usr/share/common-licenses/GPL-3', '/usr/share/licenses/common/GPL3/license.txt',
+                 '/usr/share/licenses/spdx/GPL-3.0-only.txt']
 
 
 def post(url, body, timeout):
     req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'})
     t0 = time.time()
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return json.load(r), time.time() - t0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.load(r), time.time() - t0
+    except urllib.error.HTTPError as e:
+        sys.exit(f'{url}: HTTP {e.code} {e.read(300).decode(errors="replace")}')
+    except urllib.error.URLError as e:
+        sys.exit(f'no answer from {url} ({e.reason}): start the server first (forge/scripts/serve.sh) and wait until it has loaded')
 
 
 class OpenAI:
@@ -115,6 +122,9 @@ def main():
     tests = [t.strip() for t in a.tests.split(',') if t.strip()]
     rng = random.Random()
     runs, summary = [], {}
+    prefill_file = a.prefill_file or next((p for p in PREFILL_FILES if os.path.isfile(p)), None)
+    if 'prefill' in tests and not (prefill_file and os.path.isfile(prefill_file)):
+        sys.exit('no text for the prefill test: pass --prefill-file FILE (any long plain text) or --tests greedy,sampling')
 
     if not a.no_warmup:
         api.chat('Say hello.', 16, None, False)
@@ -142,10 +152,7 @@ def main():
                  for i in range(1, a.runs + 1)]
             summary['sampling/prose_de'] = statistics.median([x for x in v if x is not None] or [0])
         elif test == 'prefill':
-            path = a.prefill_file or next((p for p in PREFILL_FILES if os.path.isfile(p)), None)
-            if not path:
-                sys.exit('no prefill text found, pass --prefill-file FILE (any long plain text)')
-            words = open(path, encoding='utf-8', errors='replace').read().split()
+            words = open(prefill_file, encoding='utf-8', errors='replace').read().split()
             if len(words) < a.prefill_words:
                 words = (words * (a.prefill_words // max(len(words), 1) + 1))
             v = [record(test, 'text', i, api.chat(prefill_prompt(words, a.prefill_words, rng), 16, None, True))['prompt_tps']

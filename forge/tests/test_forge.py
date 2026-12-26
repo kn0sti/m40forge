@@ -21,6 +21,7 @@ import unittest
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SERVE = os.path.join(ROOT, 'forge', 'scripts', 'serve.sh')
 QUANTIZE = os.path.join(ROOT, 'forge', 'scripts', 'quantize.sh')
+BUILD = os.path.join(ROOT, 'forge', 'scripts', 'build.sh')
 CHECK = os.path.join(ROOT, 'forge', 'scripts', 'check-model.py')
 BENCH = os.path.join(ROOT, 'forge', 'bench', 'bench.py')
 WRAPPER = os.path.join(ROOT, 'forge', 'integration', 'ollama', 'llama-server.wrapper')
@@ -28,9 +29,10 @@ MODELS = os.path.join(ROOT, 'forge', 'models')
 PROFILES = sorted(f[:-4] for f in os.listdir(MODELS) if f.endswith('.env'))
 
 M40 = '1, GPU-fake-m40, Tesla M40 24GB, 24000'
+M40_12GB = '1, GPU-fake-m40, Tesla M40, 12100'
 GTX = '0, GPU-fake-1080ti, NVIDIA GeForce GTX 1080 Ti, 11000'
 GTX_BUSY = '0, GPU-fake-1080ti, NVIDIA GeForce GTX 1080 Ti, 3000'
-GGML = {'F32': 0, 'F16': 1, 'Q4_0': 2, 'Q8_0': 8, 'Q5_K': 13}
+GGML = {'F32': 0, 'F16': 1, 'Q4_0': 2, 'Q8_0': 8, 'Q5_K': 13, 'BF16': 30}
 
 
 def profile(name):
@@ -61,7 +63,7 @@ def recipe_type(prof, name):
     return prof['FORGE_QUANT_TYPE']
 
 
-def write_gguf(path, prof, types=None):
+def write_gguf(path, prof, types=None, skip_kv=()):
     """A GGUF header (no tensor data) with the hyperparameters and vocabulary size of a profile and its recipe's types."""
     def s(t):
         return struct.pack('<Q', len(t)) + t.encode()
@@ -70,6 +72,8 @@ def write_gguf(path, prof, types=None):
     kv = [s('general.architecture') + struct.pack('<I', 8) + s(arch)]
     for item in prof['FORGE_CHECK_KV'].split():
         k, v = item.split('=')
+        if k in skip_kv:
+            continue
         kv.append(s(f'{arch}.{k}') + struct.pack('<II', 4, int(v)))
     n = int(prof['FORGE_CHECK_VOCAB'])
     kv.append(s('tokenizer.ggml.tokens') + struct.pack('<IIQ', 9, 8, n) + s('x') * n)
@@ -142,6 +146,15 @@ class ForgeTest(unittest.TestCase):
         env, _, _ = self.dry('qwen35moe', '--gpus', 'm40+1080ti', gpus=(),
                              env={'FORGE_GPU_M40': '1', 'FORGE_GPU_GTX1080TI': '0'})
         self.assertEqual(env['CUDA_VISIBLE_DEVICES'], '0,1')
+
+    def test_small_m40(self):
+        """The weights do not fit the 12 GB M40, alone or with 65 % of them: a warning, not an error."""
+        with open(self.model, 'wb') as f:
+            f.truncate(20 * 2**30)      # sparse
+        for gpus in ((M40_12GB,), (GTX, M40_12GB)):
+            self.assertIn('the 12 GB M40 is too small', self.dry('qwen35moe', gpus=gpus)[2])
+        for gpus in ((M40,), (GTX, M40)):
+            self.assertNotIn('warning', self.dry('qwen35moe', gpus=gpus)[2])
 
     def test_caller_environment_wins(self):
         env, _, _ = self.dry('qwen4exp', env={'GGML_CUDA_OCCAMY_MOE_Q4': '0'})
@@ -238,6 +251,37 @@ class ForgeTest(unittest.TestCase):
                 write_gguf(path, profile(name), {'blk.0.ffn_up_shexp.weight': 'Q8_0'})
                 out = self.run_cmd(sys.executable, '-I', CHECK, name, path, rc=1).stdout
                 self.assertIn('1 check(s) differ', out)
+                self.assertIn('quantize.sh ' + name, out)
+                self.run_cmd(sys.executable, '-I', CHECK, '--source', name, path)       # types do not matter in a source
+                write_gguf(path, profile(name), skip_kv=('nextn_predict_layers',))
+                for args in (('auto', path), ('--source', 'auto', path)):
+                    out = self.run_cmd(sys.executable, '-I', CHECK, *args, rc=1).stdout
+                    self.assertIn('--mtp 0', out)
+                    self.assertNotIn('quantize.sh', out)        # requantizing does not add the MTP layer
+        write_gguf(path, profile('qwen35moe'), {'blk.40.ffn_gate_inp.weight': 'BF16'})      # as in public GGUFs
+        out = self.run_cmd(sys.executable, '-I', CHECK, 'auto', path).stdout
+        self.assertIn('Nothing to do', out)
+        self.assertIn('all checks pass', out)
+
+    # ------------------------------------------------------------ build.sh
+    def test_build_compiler(self):
+        """The gcc that build.sh picks for a CUDA version, and its errors. nvcc, cmake and the compilers are stand-ins."""
+        for v in (11, 12, 13, 14):
+            write_exec(os.path.join(self.fake, f'gcc-{v}'), f'#!/bin/sh\necho {v}\n')
+            write_exec(os.path.join(self.fake, f'g++-{v}'), '#!/bin/sh\n')
+
+        def build(cuda, rc=0, cmake='3.28.3', **env):
+            write_exec(os.path.join(self.fake, 'nvcc'), f'#!/bin/sh\necho "Cuda compilation tools, release {cuda}, V{cuda}.1"\n')
+            write_exec(os.path.join(self.fake, 'cmake'), f'#!/bin/sh\necho "cmake version {cmake}"\n')
+            return self.run_cmd(BUILD, '--build', os.path.join(self.tmp, 'build'), '--no-check', rc=rc, env=env).stderr
+
+        for cuda, gcc in (('12.0', 12), ('12.3', 12), ('12.4', 13), ('12.8', 13)):
+            self.assertIn(f'CUDA {cuda}, gcc-{gcc} (gcc {gcc})', build(cuda))
+        self.assertIn('accepts gcc <= 12', build('12.0', rc=1, CC='gcc-13'))
+        self.assertIn('accepts gcc <= 13', build('12.4', rc=1, CC='gcc-14'))
+        build('12.8', CC='gcc-14')
+        self.assertIn('needs CUDA 12.x', build('13.0', rc=1))
+        self.assertIn('too old', build('12.4', rc=1, cmake='3.16.3'))
 
     # ------------------------------------------------------------ Ollama wrapper
     def test_ollama_wrapper(self):
@@ -272,6 +316,11 @@ class ForgeTest(unittest.TestCase):
                 out = self.run_cmd(start, '--model', blob, '--port', '1234', env=env).stdout
                 self.assertTrue(out.startswith(f'FORGE --model {self.model} --port 1234 '), out)
                 self.assertNotIn('\r', out)
+        with open(conf, 'w') as f:
+            f.write(f'FORGE_ROOT={self.tmp}/unreachable\nmodel qwen4exp {self.model}\n')
+        p = self.run_cmd(start, '--model', blob, env=env)
+        self.assertTrue(p.stdout.startswith('REAL '), p.stdout)
+        self.assertIn("using Ollama's own llama-server", p.stderr)     # not silently
         env['M40FORGE_OLLAMA_CONF'] = os.path.join(self.tmp, 'missing.conf')
         self.assertTrue(self.run_cmd(start, '--model', blob, env=env).stdout.startswith('REAL '))
 
@@ -307,6 +356,16 @@ class ForgeTest(unittest.TestCase):
                       'prefill 600', out)
         self.assertEqual(len(seen), 1 + 3 * 2 + 2 + 2)
         self.assertEqual({p for p, _ in seen}, {'/v1/chat/completions'})
+
+    def test_bench_errors(self):
+        srv = http.server.HTTPServer(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler)
+        port = srv.server_port
+        srv.server_close()      # nobody listens there now
+        args = (sys.executable, '-I', BENCH, '--url', f'http://127.0.0.1:{port}', '--prefill-file')
+        err = self.run_cmd(*args, BENCH, rc=1).stderr
+        self.assertIn('start the server first', err)
+        self.assertNotIn('Traceback', err)
+        self.assertIn('no text for the prefill test', self.run_cmd(*args, '/no/such/file', rc=1).stderr)
 
     # ------------------------------------------------------------ real binaries (optional)
     @unittest.skipUnless(os.environ.get('FORGE_TEST_BIN'), 'FORGE_TEST_BIN not set')
