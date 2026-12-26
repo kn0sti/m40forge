@@ -121,7 +121,7 @@ if [[ "$TWO" == 1 ]]; then share=$((10#${SPLIT#*,})) sum=$((10#${SPLIT%,*} + 10#
 m40_free=$(forge_gpu_free "$M40_ID" || true)
 need=$(($(stat -L -c %s "$MODEL_PATH") / 1048576 * share / (sum > 0 ? sum : 1)))
 if [[ -n "$m40_free" && "$m40_free" -lt "$need" ]]; then
-    forge_note "warning: the M40 has $m40_free MiB free, its share of the weights alone is about $need MiB (the 12 GB M40 is too small)"
+    forge_note "warning: the M40 has $m40_free MiB free, its share of the model file is about $need MiB: it may not fit (12 GB M40? In a one-file Qwen4 GGUF, 11.5 GB of that stay on disk)"
 fi
 
 forge_load "$(forge_profile_path gpus m40)"

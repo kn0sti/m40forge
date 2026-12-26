@@ -152,7 +152,7 @@ class ForgeTest(unittest.TestCase):
         with open(self.model, 'wb') as f:
             f.truncate(20 * 2**30)      # sparse
         for gpus in ((M40_12GB,), (GTX, M40_12GB)):
-            self.assertIn('the 12 GB M40 is too small', self.dry('qwen35moe', gpus=gpus)[2])
+            self.assertIn('it may not fit (12 GB M40?', self.dry('qwen35moe', gpus=gpus)[2])
         for gpus in ((M40,), (GTX, M40)):
             self.assertNotIn('warning', self.dry('qwen35moe', gpus=gpus)[2])
 

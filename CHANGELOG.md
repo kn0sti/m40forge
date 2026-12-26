@@ -19,7 +19,7 @@ Documentation and setup scripts only; no kernel or runtime code changed.
   LIMITS and HOW-IT-WORKS now say so.
 - "Qwen4 will not reach 100" is our expectation, not a proof; [LIMITS.md](docs/m40forge/LIMITS.md) separates measured values from
   estimates.
-- RESULTS lists every single run, the size of the quality tests, and what was not measured.
+- RESULTS lists the single runs behind its tables, the size of the quality tests, and what was not measured.
 
 ### Setup
 

@@ -50,9 +50,9 @@ wrapper.
 
 Tesla M40 24 GB + GTX 1080 Ti 11 GB (on a PCIe 1.0 x1 riser), i5-4590, 16 GB RAM, driver 580, CUDA 12.4. Single
 request, MTP with one draft token. **Decode was measured with one-line prompts, so with an almost empty context**, not at
-16k or 32k. Method, every single run and the numerics checks: [RESULTS.md](docs/m40forge/RESULTS.md).
+16k or 32k. Method, single runs and numerics checks: [RESULTS.md](docs/m40forge/RESULTS.md).
 
-**Qwen3.6-35B-A3B class** (`qwen35moe`), Q4_0, measured with a private fine-tune of Qwen3.6-35B-A3B:
+**Qwen3.6-35B-A3B class** (`qwen35moe`), Q4_0, measured with a private fine-tune of a community model based on Qwen3.6-35B-A3B:
 
 | Setup | Greedy | Chat sampling | Prefill 7.6k |
 |---|---:|---:|---:|
@@ -110,13 +110,15 @@ Qwen3.6 files leave it out (ggml-org has it as a separate file); these include i
 We checked the headers of these files, not their speed.
 
 ```bash
-# Qwen3.6-35B-A3B
+# Qwen3.6-35B-A3B  (hf is the command line tool of the Python package huggingface_hub)
+hf download unsloth/Qwen3.6-35B-A3B-MTP-GGUF Qwen3.6-35B-A3B-Q8_0.gguf --local-dir .
 python3 -I forge/scripts/check-model.py --source auto Qwen3.6-35B-A3B-Q8_0.gguf        # shapes and MTP layer
 forge/scripts/quantize.sh qwen35moe Qwen3.6-35B-A3B-Q8_0.gguf ~/models/qwen36-Q4_0.gguf
 python3 -I forge/scripts/check-model.py auto ~/models/qwen36-Q4_0.gguf                 # now also the tensor types
 
 # Qwen4-35B-A3B: two files, keep them together; draft_vocab.py makes the short token list for the MTP draft
-forge/scripts/quantize.sh qwen4exp Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf ~/models/qwen4/Qwen4-Q4_0.gguf
+hf download unsloth/Qwen4-35B-A3B-GGUF --include "Q8_0/*" --local-dir .
+forge/scripts/quantize.sh qwen4exp Q8_0/Qwen4-35B-A3B-Q8_0-00001-of-00002.gguf ~/models/qwen4/Qwen4-Q4_0.gguf
 python3 -I scripts/qwen4/draft_vocab.py ~/models/qwen4/Qwen4-Q4_0-00001-of-00002.gguf -o ~/models/qwen4/draft_vocab_latin.txt
 ```
 

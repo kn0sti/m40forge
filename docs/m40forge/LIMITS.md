@@ -57,8 +57,8 @@ once would bring the factor to about 1.4x (estimate).
 What this means with the built-in MTP layer:
 
 - A 4-token step costs about 1.8-2.1x a single step today (1.75x with the GDN improvement, estimate).
-- With one draft, 89-91 % of the drafts are accepted on code and JSON, 59 % on German prose. With three drafts it is 73 % and
-  31 %.
+- With one draft, 89-91 % of the drafts are accepted on code and JSON, 59 % on German prose. With three drafts it is 72-73 % and
+  32 %.
 - Measured on code: 71 tok/s with 2 drafts, 69 with 3, 75.4 with 1. With the GDN improvement our estimate is 85-90.
 
 A better draft model changes this. The upstream author reports 96.5 % acceptance and 72 tok/s with 3 drafts on Python code,
@@ -82,7 +82,7 @@ modules.
 | Exact sampling path | Off while a grammar is active (JSON schema, tool calls) or a reasoning budget is set: then the full sampler runs over all 248,320 logits. That speed was not measured. All our speed tests ran without thinking and without tools. |
 | Second card on x1 | Fine for decode (8-32 KB per token). Qwen4 prefill sends 64 MB per 2048-token ubatch over the riser (about 0.26 s at PCIe 1.0 x1). |
 | Draft graph path guard | The slim MTP draft graph of the upstream code (`LLAMA_MTP_LAST_QUERY`) only engages when the model is passed under one hard-coded path. It is small: 86 -> 87 tok/s greedy on the M40 in an early build, and our `qwen35moe` figures include it. Without it `serve.sh` prints `slim MTP draft graph off`. To switch it on: `sudo mkdir -p /models && sudo ln -s /path/to/your-Q4_0.gguf /models/occamy-1.0-Q4_0-headq40b-mtp.gguf`. |
-| Loading Qwen4 | The engram table (11.5 GB) is read from disk on demand in every load mode. Keep it on an SSD. The profile's `--load-mode mmap` took 287 s to load cold from our SATA SSD, `-- --load-mode none --lazy-mode on` about 150 s at the same speed (one comparison, an earlier build). |
+| Loading Qwen4 | The engram table (11.5 GB) is read from disk on demand in every load mode. Keep it on an SSD. The profile's `--load-mode mmap` took 287 s to load cold from our SATA SSD, `-- --load-mode none --lazy-mode on` about 150 s at the same speed (one comparison, an earlier build). Through the Ollama wrapper the profile wins: change `--load-mode` in `FORGE_ARGS` of `forge/models/qwen4exp.env` there. |
 | Long Qwen4 prompts | Upstream known issue: prompts longer than two ubatches can give different greedy output per request (MoE fusion group + graph reordering); see [docs/qwen4/README.md](../qwen4/README.md). |
 | Toolchain | CUDA 12.x only: CUDA 13 dropped sm_52 and sm_61. Newest gcc per version: 12 for CUDA 12.0-12.3, 13 for 12.4-12.6, 14 from 12.8. We tested 12.4 with gcc 13. |
 | Profilers | nvprof metrics fail with driver 580 on these cards and Nsight Compute does not support Maxwell or Pascal: only timing measurements are possible. |

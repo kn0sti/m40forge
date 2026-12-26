@@ -46,4 +46,5 @@ behind Ollama with the wrapper.
 
 **Did an AI write this?**
 Most of the new code, yes, with an AI coding agent (see the commit trailers). The numbers were measured on real hardware. The
-new Qwen4 kernels have check modes that compare them with a reference: [VALIDATION.md](VALIDATION.md).
+new MoE and GDN kernels for Qwen4 have check modes that compare them with a reference; the hyper-connection kernels have
+none and were only compared in A/B runs: [VALIDATION.md](VALIDATION.md).

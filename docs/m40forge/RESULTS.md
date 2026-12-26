@@ -24,7 +24,7 @@ m40forge, the table says what it is. Nothing here was measured on other hardware
   not seen it. `bench.py` shuffles the words for every run, so that it can repeat the test without hitting the prompt cache.
 - **MTP**: one draft token per step unless a row says otherwise. Acceptance comes from the server's `draft_n` and
   `draft_n_accepted`.
-- **Which run**: all runs are listed under [Every run](#every-run). Qwen3.6 figures are the typical value of three runs.
+- **Which run**: the runs behind the tables are listed under [Runs behind the tables](#runs-behind-the-tables). Qwen3.6 figures are the typical value of three runs.
   Qwen4 figures are the last run of a prompt: the first one reads new rows of the engram table from the SSD and is 5-12 %
   slower. Qwen4 prefill also depends on what is in the page cache, hence "up to".
 - Launch flags and kernel switches are those of `forge/models/<arch>.env`. Two cards: GTX 1080 Ti first (front layers),
@@ -34,7 +34,7 @@ m40forge, the table says what it is. Nothing here was measured on other hardware
 
 ## Qwen3.6-35B-A3B class (`qwen35moe`)
 
-Measured with a private fine-tune of Qwen3.6-35B-A3B (same architecture and tensor shapes), quantized with the m40forge
+Measured with a private fine-tune of a community model based on Qwen3.6-35B-A3B (same architecture and tensor shapes), quantized with the m40forge
 recipe: everything Q4_0 including shared expert and head (`forge/scripts/quantize.sh qwen35moe`, requantized from Q6_K).
 We have not measured a public GGUF yet. MTP 1. Decode figures use the `prose_de` prompt, sent through Ollama's API.
 
@@ -64,7 +64,7 @@ What the rows show:
   per row through upstream's CPU sampler. Without the penalty upstream already reaches 95-98, m40forge 99-101. Putting
   top_k before the penalties (`--samplers`) also brings upstream to about 95, but then other tokens can survive; m40forge
   keeps the default order and the exact result ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#exact-sampling)).
-- **Second card: 103 -> 110 greedy (+6 %), 97 -> 106 with sampling (+9 %), 540 -> 655 prefill (+21 %)**: the GTX 1080 Ti
+- **Second card: 103 -> 110 greedy (about +6 %, medians 103.4 and 109.9), 97 -> 106 with sampling (+9 %), 540 -> 655 prefill (+21 %)**: the GTX 1080 Ti
   takes the front 35 % of the layers with its own sm_61 build of the fused kernels.
 - Against the stock Ollama row, same request: 2.3x decode and 2.1x prefill with both cards. Part of that is the
   quantization, see (1).
@@ -96,7 +96,8 @@ on Python code ([docs/qwen4/README.md](../qwen4/README.md), R11). We have not tr
 
 - Upstream Qwen4 branch -> m40forge on the same M40: **+36 %** (German prose). Both cards: **+51 %** over the upstream
   branch on the M40, about **1.5x** stock Ollama with one draft token (last runs, 42.9 -> 63.5; other quantization).
-- With chat sampling and both cards: 56-62 on German prose, measured through Ollama at 64k context with a 34/66 split.
+- With chat sampling and both cards: 55-62 on short German answers (54.9, 62.4, 56.9, 62.2), measured through Ollama at 64k
+  context with a 34/66 split.
 - What makes the difference: the upstream Qwen4 branch was cut before the R3 release, so with MTP every 2-token verify
   step ran on stock kernels. m40forge merged R3 into it and added a fused Qwen4 MoE window (1-4 rows), the GDN verify
   windows for 2/3/4 tokens, fused hyper-connection kernels (HC_FRONT, HC_UP v3) and the reduced MTP draft head.
@@ -109,8 +110,8 @@ MTP details (two cards, greedy, last run; the row without MTP is from a slightly
 |---|---:|---:|---:|---|
 | 0 (no MTP) | 58.8 | 55.3 | 56.5 | - |
 | 1 (default) | 63.5 | 75.4 | 76.4 | 59 % / 89 % / 91 % |
-| 2 | 49.2 | 71.1 | 72.2 | 41 % / 83 % / 87 % |
-| 3 | 42.3 | 68.6 | 70.1 | 31 % / 73 % / 73 % |
+| 2 | 49.2 | 71.1 | 72.2 | 41 % / 83 % / 88 % |
+| 3 | 42.3 | 68.6 | 70.1 | 32 % / 72 % / 73 % |
 
 With this draft layer more drafts do not help: a verify step with 3-4 tokens costs 1.8-2.1x a single step here (see
 [LIMITS.md](LIMITS.md)). German prose gains least because the draft head guesses it worse.
@@ -129,9 +130,10 @@ Small tests of our own, no public benchmark. **There is no perplexity or KLD res
   profile uses above that ([LIMITS.md](LIMITS.md#other-limits)).
 - The weights were converted from Q6_K (Qwen3.6 class) and Q8_0 (Qwen4), without an importance matrix.
 
-## Every run
+## Runs behind the tables
 
-tok/s, in the order measured, 2026-12-20 and 21. Empty: not measured.
+tok/s, in the order measured, 2026-12-20 to 22. Empty: not measured. Runs of builds in between are left out (Qwen4 43 to 62 on
+the way to 63.5). An older note of 679 prefill for the Qwen3.6 class was a shorter text of about 6.6k tokens.
 
 Qwen3.6 class, `prose_de`. "T0 + penalty" is temperature 0 with presence_penalty 1, "no penalty" is chat sampling with
 presence_penalty 0:
@@ -142,6 +144,7 @@ presence_penalty 0:
 | llamaxwell-35, M40, upstream flags | 106.1 106.3 106.3 | | 74.5 72.8 73.2 | 98.3 95.0 94.9 | 497 |
 | same, top_k before penalties | 106.1 106.1 106.1 | | 93.7 97.8 93.4 | 96.0 96.5 95.7 | 496 |
 | same, and `-b 4096 -ub 2048` | 105.7 105.7 105.8 | | 95.0 93.5 95.5 | 95.4 97.1 97.0 | 539 |
+| same, second time | 105.2 105.3 105.2 | | 93.1 92.7 95.9 | 95.2 91.6 97.2 | 537 |
 | m40forge, M40 | 103.3 103.9 103.4 | 97.4 98.7 98.6 97.2 98.6 98.6 | 97.4 96.4 97.0 | 100.8 99.7 99.3 | 540 |
 | m40forge, both cards | 109.4 110.0 109.9 | 105.4 108.2 107.1 105.4 108.4 108.4 | 106.7 105.9 106.0 | 108.0 109.8 107.2 | 667 668 |
 | same, during a power measurement | | 108.2 107.2 | 109.2 100.9 107.9 | | 670 (10.1k tokens) |
