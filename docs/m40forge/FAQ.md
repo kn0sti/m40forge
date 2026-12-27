@@ -8,8 +8,9 @@ the exact sampling path, the Pascal port with the two-card split, the Qwen4 kern
 [KERNELS.md](KERNELS.md) lists it file by file.
 
 **Is there a stock llama.cpp baseline with the same Q4_0 file?**
-Not yet. The stock row is Ollama 0.40.22 with IQ4_XS and one MTP draft on both cards: 46. The like-for-like comparison is
-upstream against m40forge, same file, same M40: 73 -> 97 with chat sampling.
+Yes, since 27 December 2026: 65 greedy and 53 with chat sampling on both cards for the Qwen3.6 class, against 111 and 107 with
+m40forge in the same session ([RESULTS.md](RESULTS.md#against-unmodified-llamacpp-with-the-same-files)). Earlier versions of these pages compared with
+Ollama and IQ4_XS files (46), which made the gap look larger. The gain over upstream, same file, same M40, is 73 -> 97 with chat sampling.
 
 **Can't I just put top_k before the penalties?**
 You can: that gave about 95 on the unmodified upstream build. But then other tokens can survive. m40forge keeps the default

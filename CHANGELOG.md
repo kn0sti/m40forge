@@ -10,6 +10,10 @@ Documentation and setup scripts only; no kernel or runtime code changed.
 ### Corrected statements
 
 - **Qwen4 prefill on two cards is up to 390**, not up to 488: the 488 was measured with MTP off.
+- **The comparison with stock software now uses the same Q4_0 files.** Unmodified llama.cpp reaches 65 greedy and 53 with chat
+  sampling for the Qwen3.6 class on both cards, and 47 for Qwen4. So m40forge is 1.7x, 2.0x and 1.4x as fast, not 2.3x and 1.5x:
+  the rest of the older gap came from another quantization, Ollama's own split and the settings of the request
+  ([RESULTS.md](docs/m40forge/RESULTS.md#against-unmodified-llamacpp-with-the-same-files)).
 - **Stock Ollama on Qwen4**: 39-43 with one MTP draft. The 31 given before was Ollama's default of 4 drafts. m40forge is
   about 1.5x as fast, not 2.0x.
 - **Stock Ollama on the Qwen3.6 class** (46) did not run with Ollama's defaults, but at temperature 0 with one draft and the

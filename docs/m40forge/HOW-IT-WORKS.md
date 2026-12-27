@@ -15,7 +15,7 @@ and the kernels Qwen4-35B-A3B needed. This page explains each piece. Which code 
 ## The starting point: fused windows on Maxwell
 
 A 35B-A3B MoE model reads about 2 GB of weights per generated token. On a Tesla M40 (288 GB/s nominal) that would allow
-more than 100 tok/s in theory, but stock Ollama got 46 even with the GTX 1080 Ti helping: a token runs through
+more than 100 tok/s in theory, but unmodified llama.cpp gets 62 with a Q4_0 file: a token runs through
 hundreds of small kernels, each paying a launch cost and leaving the memory bus idle in between, and Maxwell has no
 `dp4a` for the int8 dot products that the quantized kernels are built on.
 

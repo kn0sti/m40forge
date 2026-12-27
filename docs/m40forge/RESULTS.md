@@ -41,6 +41,8 @@ We have not measured a public GGUF yet. MTP 1. Decode figures use the `prose_de`
 | Setup | Weights | Greedy | Chat sampling | Prefill 7.6k |
 |---|---|---:|---:|---:|
 | Ollama 0.40.22, stock runner, both cards | IQ4_XS | 46 (1) | | 305 |
+| unmodified llama.cpp, M40 (4) | Q4_0 | 62 | 51 | 325 |
+| unmodified llama.cpp, both cards (4) | Q4_0 | 65 | 53 | 445 |
 | llamaxwell-35 (upstream R3 kernels), M40 | Q4_0 | 106 | 73 | 540 (2) |
 | **m40forge, M40** | Q4_0 | 103 | **97** | 540 |
 | **m40forge, GTX 1080 Ti + M40** | Q4_0 | **110** | **106** | **655** (3) |
@@ -48,13 +50,15 @@ We have not measured a public GGUF yet. MTP 1. Decode figures use the `prose_de`
 (1) Temperature 0, but with the presence penalty of 1.0 from the model's settings, and one draft token
 (`--spec-draft-n-max 1`; Ollama's own default is 4). The same request gave 107-108 with m40forge on both cards and 98.6 on
 the M40. IQ4_XS is another quantization, so this row compares setups, not only kernels. With more layers on the 1080 Ti than
-Ollama chooses, the stock runner of Ollama 0.34.4 reached 48.9 decode and 382 prefill. A stock llama.cpp run with the same
-Q4_0 file is missing.
+Ollama chooses, the stock runner of Ollama 0.34.4 reached 48.9 decode and 382 prefill. For the same Q4_0
+file see (4).
 
 (2) With m40forge's batch sizes (`-b 4096 -ub 2048`); 497 with the upstream launcher's flags.
 
 (3) From a build that also carries the Qwen4 code, like this repository (greedy there: 110.7). The other m40forge figures in
 this table are from before that merge, when prefill was 668.
+
+(4) See [Against unmodified llama.cpp, with the same files](#against-unmodified-llamacpp-with-the-same-files).
 
 What the rows show:
 
@@ -66,8 +70,8 @@ What the rows show:
   keeps the default order and the exact result ([HOW-IT-WORKS.md](HOW-IT-WORKS.md#exact-sampling)).
 - **Second card: 103 -> 110 greedy (about +6 %, medians 103.4 and 109.9), 97 -> 106 with sampling (+9 %), 540 -> 655 prefill (+21 %)**: the GTX 1080 Ti
   takes the front 35 % of the layers with its own sm_61 build of the fused kernels.
-- Against the stock Ollama row, same request: 2.3x decode and 2.1x prefill with both cards. Part of that is the
-  quantization, see (1).
+- Against unmodified llama.cpp with the same file, both cards: **1.7x greedy, 2.0x chat sampling, 1.5x prefill**, see (4). Against
+  Ollama with an IQ4_XS file it is 2.3x and 2.1x prefill, but a good part of that is the quantization, see (1).
 
 ## Qwen4-35B-A3B (`qwen4exp`)
 
@@ -79,6 +83,7 @@ F16 KV cache.
 | Setup | German prose | Code | JSON | Prefill 7.6k |
 |---|---:|---:|---:|---:|
 | Ollama 0.40.22, stock runner, both cards, IQ4_XS, 1 draft | 39-43 | | | 208 |
+| unmodified llama.cpp, both cards, same Q4_0 files | 46.6 | 53.6 | 55.3 | 336 |
 | Ollama 0.40.22, stock runner, both cards, our Q4_0 files, Ollama's default options (1) | 31-33 | | | |
 | llamaxwell-35 Qwen4 branch (upstream, `qwen4-perf-rc-20261211`), M40 (2) | 42 | | | 345 |
 | **m40forge, M40** | **57.3** | **66.0** | **66.7** | 353 |
@@ -95,7 +100,8 @@ on Python code ([docs/qwen4/README.md](../qwen4/README.md), R11). We have not tr
 (3) 285-390 in the runs with MTP on. With MTP off (`--mtp 0`) prefill reached 488.
 
 - Upstream Qwen4 branch -> m40forge on the same M40: **+36 %** (German prose). Both cards: **+51 %** over the upstream
-  branch on the M40, about **1.5x** stock Ollama with one draft token (last runs, 42.9 -> 63.5; other quantization).
+  branch on the M40, about **1.4x** unmodified llama.cpp with the same files and one draft token
+  ([below](#against-unmodified-llamacpp-with-the-same-files)).
 - With chat sampling and both cards: 55-62 on short German answers (54.9, 62.4, 56.9, 62.2), measured through Ollama at 64k
   context with a 34/66 split.
 - What makes the difference: the upstream Qwen4 branch was cut before the R3 release, so with MTP every 2-token verify
@@ -130,6 +136,29 @@ Small tests of our own, no public benchmark. **There is no perplexity or KLD res
   profile uses above that ([LIMITS.md](LIMITS.md#other-limits)).
 - The weights were converted from Q6_K (Qwen3.6 class) and Q8_0 (Qwen4), without an importance matrix.
 
+## Against unmodified llama.cpp, with the same files
+
+Measured on 27 December 2026, one after the other in one session: the llama.cpp server that ships with Ollama 0.40.22 (commit
+`aa16847d7`, CUDA 12 build, no m40forge or llamaxwell code), then the m40forge build that runs on the test machine since 21
+December. Same Q4_0 file, same layer split (35/65 and 40/60), one draft token, 16k context, flash attention on. Client:
+`bench.py`, three runs each, straight to the server. The prefill prompt has about 6.6k tokens here. Medians:
+
+| Both cards | Greedy, German prose | Code | JSON | Chat sampling | Prefill |
+|---|---:|---:|---:|---:|---:|
+| Qwen3.6 class, unmodified llama.cpp | 65.3 | 73.3 | 72.3 | 52.8 | 445 |
+| Qwen3.6 class, **m40forge** | **111.4** | **120.8** | **118.6** | **106.9** | **679** |
+| | 1.7x | 1.6x | 1.6x | 2.0x | 1.5x |
+| Qwen4, unmodified llama.cpp | 46.6 | 53.6 | 55.3 | 39.9 | 336 |
+| Qwen4, **m40forge** | **64.6** | **72.5** | **76.6** | **63.4** | **385** |
+| | 1.4x | 1.4x | 1.4x | 1.6x | 1.15x |
+
+Unmodified llama.cpp on the M40 alone, Qwen3.6 class: 61.5, 65.3, 66.3, 51.4 and 325.
+
+- The older rows with Ollama and IQ4_XS files (46 and 39-43) differ from these in more than one way: the quantization, the split
+  that Ollama chooses, and for the Qwen3.6 class a presence penalty in the request. We did not separate the three. For the
+  Qwen3.6 class the Q4_0 file was clearly faster on the stock build too (prefill 305 -> 445), so it is worth a try without m40forge.
+- We did not build upstream llama.cpp ourselves. Another compiler or a newer commit may give other numbers.
+
 ## Runs behind the tables
 
 tok/s, in the order measured, 2026-12-20 to 22. Empty: not measured. Runs of builds in between are left out (Qwen4 43 to 62 on
@@ -141,6 +170,9 @@ presence_penalty 0:
 | Setup | Greedy | T0 + penalty | Chat sampling | No penalty | Prefill |
 |---|---|---|---|---|---|
 | Ollama stock runner, both cards, IQ4_XS, 1 draft | | 45.7 46.4 46.5 | | | 305 |
+| unmodified llama.cpp, M40, 27 December | 61.5 61.4 61.5 | | 51.4 51.6 50.7 | | 325 324 326 (6.6k tokens) |
+| unmodified llama.cpp, both cards, 27 December | 64.7 65.3 65.3 | | 52.2 52.8 54.4 | | 447 443 445 (6.6k tokens) |
+| m40forge, both cards, 27 December | 109.7 111.4 112.5 | | 106.8 106.9 107.0 | | 679 679 678 (6.6k tokens) |
 | llamaxwell-35, M40, upstream flags | 106.1 106.3 106.3 | | 74.5 72.8 73.2 | 98.3 95.0 94.9 | 497 |
 | same, top_k before penalties | 106.1 106.1 106.1 | | 93.7 97.8 93.4 | 96.0 96.5 95.7 | 496 |
 | same, and `-b 4096 -ub 2048` | 105.7 105.7 105.8 | | 95.0 93.5 95.5 | 95.4 97.1 97.0 | 539 |
@@ -158,6 +190,8 @@ Qwen4, greedy:
 | same, 4 drafts | 25.7 28.6 | | | 208 |
 | same, no MTP | 28.9 22.0 | | | 220 |
 | Ollama stock runner, both cards, our Q4_0, default options (prompt for 150 words) | 31.1 33.3, chat sampling 30.9 | | | |
+| unmodified llama.cpp, both cards, our Q4_0, 1 draft, 27 December | 41.8 46.6 46.7, chat sampling 40.5 38.6 39.9 | 50.5 53.9 53.6 | 52.7 55.3 55.3 | 336 336 350 (6.6k tokens) |
+| m40forge, both cards, 27 December | 61.0 65.1 64.6, chat sampling 58.8 63.4 65.4 | 68.1 72.5 72.7 | 73.0 76.6 76.7 | 385 396 375 (6.6k tokens) |
 | upstream branch unmodified, M40, weights from IQ4_XS, engram table on a hard disk | 4.0 17.1 42.4 | | | 17 |
 | upstream kernels in our first merged build, M40 | 26.6 41.9 42.0 | | | 345 |
 | m40forge, M40 | 51.6 57.3 | 61.6 66.0 | 63.4 66.7 | 353 |

@@ -4,7 +4,7 @@ Open work, roughly in order of value per effort. Nothing here is promised; estim
 
 ## Measurements that are missing
 
-- The tagged release build, a public GGUF, and a stock llama.cpp run with the same Q4_0 file.
+- The tagged release build and a public GGUF.
 - Decode speed at 8k, 16k and 32k context, with and without the approximate attention
   ([LIMITS.md](LIMITS.md#other-limits)), and its effect on answers.
 - Perplexity or KLD of the Q4_0 recipe and of the kernels ([VALIDATION.md](VALIDATION.md)).
