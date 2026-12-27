@@ -3,7 +3,7 @@
 Versions of m40forge. Speeds are in tokens per second on one Tesla M40 24 GB and one GTX 1080 Ti 11 GB; method and test
 machine are in [docs/m40forge/RESULTS.md](docs/m40forge/RESULTS.md).
 
-## Unreleased
+## v0.1.1 (27 December 2026)
 
 One changed setting in the Qwen3.6 profile, documentation and scripts; no kernel or runtime code changed.
 
