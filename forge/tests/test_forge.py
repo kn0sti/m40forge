@@ -24,6 +24,7 @@ QUANTIZE = os.path.join(ROOT, 'forge', 'scripts', 'quantize.sh')
 BUILD = os.path.join(ROOT, 'forge', 'scripts', 'build.sh')
 CHECK = os.path.join(ROOT, 'forge', 'scripts', 'check-model.py')
 BENCH = os.path.join(ROOT, 'forge', 'bench', 'bench.py')
+LONGCTX = os.path.join(ROOT, 'forge', 'bench', 'longctx.py')
 WRAPPER = os.path.join(ROOT, 'forge', 'integration', 'ollama', 'llama-server.wrapper')
 MODELS = os.path.join(ROOT, 'forge', 'models')
 PROFILES = sorted(f[:-4] for f in os.listdir(MODELS) if f.endswith('.env'))
@@ -155,6 +156,10 @@ class ForgeTest(unittest.TestCase):
             self.assertIn('it may not fit (12 GB M40?', self.dry('qwen35moe', gpus=gpus)[2])
         for gpus in ((M40,), (GTX, M40)):
             self.assertNotIn('warning', self.dry('qwen35moe', gpus=gpus)[2])
+
+    def test_full_attention(self):
+        # the approximation loses facts from the older context (docs/m40forge/RESULTS.md, "Long context")
+        self.assertEqual(profile('qwen35moe')['GGML_CUDA_OCCAMY_FA_SPARSE'], '0')
 
     def test_caller_environment_wins(self):
         env, _, _ = self.dry('qwen4exp', env={'GGML_CUDA_OCCAMY_MOE_Q4': '0'})
@@ -356,6 +361,46 @@ class ForgeTest(unittest.TestCase):
                       'prefill 600', out)
         self.assertEqual(len(seen), 1 + 3 * 2 + 2 + 2)
         self.assertEqual({p for p, _ in seen}, {'/v1/chat/completions'})
+
+    def test_longctx(self):
+        # a server that reads the whole prompt, but forgets the code of the first locker it is asked for
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                if self.path == '/tokenize':
+                    res = {'tokens': body['content'].split()}
+                else:
+                    prompt, out = body['prompt'], 'ok'
+                    question = re.search(r'codes of these lockers: (.*?)\?', prompt)
+                    if question:
+                        codes = dict(re.findall(r'code of locker (\w+) is (\d+)', prompt))
+                        names = question.group(1).split(', ')
+                        out = '\n'.join(f'{n}: {codes[n]}' for n in names[1:])
+                    elif 'word for word' in prompt:
+                        out = re.search(r'\[PASSAGE K7\] (.*?) \[END OF K7\]', prompt).group(1)
+                    res = {'content': out, 'timings': {'predicted_per_second': 100.0}}
+                res = json.dumps(res).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(res)))
+                self.end_headers()
+                self.wfile.write(res)
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.HTTPServer(('127.0.0.1', 0), Handler)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        text = os.path.join(self.tmp, 'text.txt')
+        with open(text, 'w') as f:
+            f.write('\n\n'.join(f'Paragraph {i} ' + 'has some more words ' * 30 for i in range(60)))
+        args = (sys.executable, '-I', LONGCTX, '--url', f'http://127.0.0.1:{srv.server_port}', '--runs', '1', '--sizes',
+                '0,4000', '--text')
+        out = self.run_cmd(*args, text).stdout.splitlines()
+        self.assertEqual(out[1].split(), ['0', '100.0', '100.0', '-', '-'])
+        self.assertEqual(out[2].split(), ['4000', '100.0', '100.0', '27/30', '100', '%'])
+        self.assertIn('too little text', self.run_cmd(*args, '/no/such/file', rc=1).stderr)
 
     def test_bench_errors(self):
         srv = http.server.HTTPServer(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler)

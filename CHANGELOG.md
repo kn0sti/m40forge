@@ -3,20 +3,34 @@
 Versions of m40forge. Speeds are in tokens per second on one Tesla M40 24 GB and one GTX 1080 Ti 11 GB; method and test
 machine are in [docs/m40forge/RESULTS.md](docs/m40forge/RESULTS.md).
 
-## Unreleased
+## v0.1.1 (27 December 2026)
 
-Documentation and setup scripts only; no kernel or runtime code changed.
+One changed setting in the Qwen3.6 profile, documentation and scripts; no kernel or runtime code changed.
+
+### Changed
+
+- **The `qwen35moe` profile now uses full attention** (`GGML_CUDA_OCCAMY_FA_SPARSE=0`). v0.1.0 took over an approximate attention
+  from upstream that starts at 8,192 tokens of context. In our new test it found 23 of 30 facts in a 16k text and 11 of 30 at
+  32k; full attention finds all 30, at the same speed at 16k and about 6 % less at 32k. **On v0.1.0, set the variable
+  yourself.** Behind Ollama: change it in `forge/models/qwen35moe.env` and reload the model.
+
+### Added
+
+- `forge/bench/longctx.py` measures decode speed and recall at 4k to 32k context; results in
+  [RESULTS.md](docs/m40forge/RESULTS.md#long-context).
 
 ### Corrected statements
 
 - **Qwen4 prefill on two cards is up to 390**, not up to 488: the 488 was measured with MTP off.
+- **The comparison with stock software now uses the same Q4_0 files.** Unmodified llama.cpp reaches 65 greedy and 53 with chat
+  sampling for the Qwen3.6 class on both cards, and 47 for Qwen4. So m40forge is 1.7x, 2.0x and 1.4x as fast, not 2.3x and 1.5x:
+  the rest of the older gap came from another quantization, Ollama's own split and the settings of the request
+  ([RESULTS.md](docs/m40forge/RESULTS.md#against-unmodified-llamacpp-with-the-same-files)).
 - **Stock Ollama on Qwen4**: 39-43 with one MTP draft. The 31 given before was Ollama's default of 4 drafts. m40forge is
   about 1.5x as fast, not 2.0x.
 - **Stock Ollama on the Qwen3.6 class** (46) did not run with Ollama's defaults, but at temperature 0 with one draft and the
   model's presence penalty. The same request gives 107-108 here (2.3x), with another quantization.
 - Greedy on the M40 alone is 103 (median of three runs), not 104.
-- The `qwen35moe` profile uses an approximate attention above 8,192 tokens of context, taken over from upstream. README,
-  LIMITS and HOW-IT-WORKS now say so.
 - "Qwen4 will not reach 100" is our expectation, not a proof; [LIMITS.md](docs/m40forge/LIMITS.md) separates measured values from
   estimates.
 - RESULTS lists the single runs behind its tables, the size of the quality tests, and what was not measured.

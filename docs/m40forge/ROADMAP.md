@@ -4,9 +4,9 @@ Open work, roughly in order of value per effort. Nothing here is promised; estim
 
 ## Measurements that are missing
 
-- The tagged release build, a public GGUF, and a stock llama.cpp run with the same Q4_0 file.
-- Decode speed at 8k, 16k and 32k context, with and without the approximate attention
-  ([LIMITS.md](LIMITS.md#other-limits)), and its effect on answers.
+- The tagged release build and a public GGUF.
+- Long context beyond 32k, and with Qwen4 or chat sampling (4k to 32k greedy for the Qwen3.6 class is in
+  [RESULTS.md](RESULTS.md#long-context)).
 - Perplexity or KLD of the Q4_0 recipe and of the kernels ([VALIDATION.md](VALIDATION.md)).
 - Qwen4 with an external MTP draft model.
 

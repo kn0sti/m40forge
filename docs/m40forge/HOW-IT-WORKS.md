@@ -15,7 +15,7 @@ and the kernels Qwen4-35B-A3B needed. This page explains each piece. Which code 
 ## The starting point: fused windows on Maxwell
 
 A 35B-A3B MoE model reads about 2 GB of weights per generated token. On a Tesla M40 (288 GB/s nominal) that would allow
-more than 100 tok/s in theory, but stock Ollama got 46 even with the GTX 1080 Ti helping: a token runs through
+more than 100 tok/s in theory, but unmodified llama.cpp gets 62 with a Q4_0 file: a token runs through
 hundreds of small kernels, each paying a launch cost and leaving the memory bus idle in between, and Maxwell has no
 `dp4a` for the int8 dot products that the quantized kernels are built on.
 
@@ -28,8 +28,8 @@ solve that for `qwen35moe` with **fused windows**:
 - If it matches, one persistent kernel (`moe_v3`, `gdn_fused`, ...) computes the whole window: activations stay in FP32
   registers and shared memory, blocks synchronize with a grid barrier, weights stream through once.
 - If anything differs, the window is rejected and the stock nodes run: for these MoE and GDN windows, a model that does not
-  fit gets slower, not wrong. (One upstream kernel is different: above 8k context the decode attention of `qwen35moe` is an
-  approximation, see [LIMITS.md](LIMITS.md#other-limits).)
+  fit gets slower, not wrong. (One upstream kernel is different: an approximate
+  decode attention for `qwen35moe` above 8k context. The profile keeps it off, see [LIMITS.md](LIMITS.md#other-limits).)
 - Around that: int8 dot products emulated with 16-bit `XMAD` instructions (`sm52-xmad.cuh`), a Maxwell decode
   FlashAttention and a GEMM prefill attention, a row-packed vocabulary head, MTP (one draft token per step) with fused
   2-row verify kernels, a 16-byte argmax readback instead of copying 248,320 logits, and CUDA graphs.

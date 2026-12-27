@@ -43,7 +43,7 @@ wrapper.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/m40forge/img/speed-dark.png">
-  <img alt="Decode speed in tokens per second: Qwen3.6-35B-A3B class with chat sampling and greedy, Qwen4-35B-A3B German prose; stock Ollama, llamaxwell-35 and m40forge on one and two cards" src="docs/m40forge/img/speed-light.png">
+  <img alt="Decode speed in tokens per second: Qwen3.6-35B-A3B class with chat sampling and greedy, Qwen4-35B-A3B German prose; unmodified llama.cpp, llamaxwell-35 and m40forge on one and two cards" src="docs/m40forge/img/speed-light.png">
 </picture>
 
 ## Results
@@ -56,7 +56,8 @@ request, MTP with one draft token. **Decode was measured with one-line prompts, 
 
 | Setup | Greedy | Chat sampling | Prefill 7.6k |
 |---|---:|---:|---:|
-| stock Ollama 0.40.22, both cards, IQ4_XS (1) | 46 | | 305 |
+| unmodified llama.cpp, M40 (1) | 62 | 51 | 325 |
+| unmodified llama.cpp, both cards (1) | 65 | 53 | 445 |
 | llamaxwell-35, M40 | 106 | 73 | 540 |
 | m40forge, M40 | 103 | 97 | 540 |
 | **m40forge, GTX 1080 Ti + M40** | **110** | **106** | **655** |
@@ -65,13 +66,15 @@ request, MTP with one draft token. **Decode was measured with one-line prompts, 
 
 | Setup | German prose | Code | JSON | Prefill 7.6k |
 |---|---:|---:|---:|---:|
-| stock Ollama 0.40.22, both cards, IQ4_XS (1) | 39-43 | | | 208 |
+| unmodified llama.cpp, both cards (1) | 46.6 | 53.6 | 55.3 | 336 |
 | llamaxwell-35 Qwen4 branch, M40 (2) | 42 | | | 345 |
 | m40forge, M40 | 57.3 | 66.0 | 66.7 | 353 |
 | **m40forge, GTX 1080 Ti + M40** | **63.5** | **75.4** | **76.4** | up to **390** |
 
-(1) One draft token, but another quantization: this compares setups, not only kernels. The Qwen3.6 row ran at temperature 0
-with a presence penalty; the same request gave 107-108 with m40forge. A stock llama.cpp run with the same Q4_0 is missing.
+(1) The llama.cpp server that ships with Ollama 0.40.22 (commit aa16847d7), without any m40forge code: same Q4_0 file, same
+split, one draft token. Measured on 27 December 2026 with `bench.py`, m40forge right after it on both cards. **m40forge was
+1.7x as fast greedy, 2.0x with chat sampling and 1.5x at prefill for the Qwen3.6 class, and 1.4x, 1.6x and 1.15x for Qwen4.**
+[Single runs](docs/m40forge/RESULTS.md#against-unmodified-llamacpp-with-the-same-files). Ollama with IQ4_XS files was slower than that, see there.
 
 (2) With the model's built-in MTP layer. The upstream author reports more with an external draft model, see RESULTS.
 
@@ -184,9 +187,11 @@ and who wrote it: [KERNELS.md](docs/m40forge/KERNELS.md).
 
 ## Limits
 
-- **Qwen3.6 above 8k context uses an approximate attention.** The profile takes this over from llamaxwell-35: while
-  writing, the attention layers read the last ~4096 tokens plus 16 selected blocks of 256 older ones, not everything. Our
-  quality tests used short prompts and do not cover it. `GGML_CUDA_OCCAMY_FA_SPARSE=0` turns it off. Qwen4 is not affected.
+- **If you run v0.1.0 with Qwen3.6 above 8k context, set `GGML_CUDA_OCCAMY_FA_SPARSE=0`.** Up to v0.1.0 the profile took over an
+  approximate attention from llamaxwell-35 that skips part of the older context. In our test it found 23 of 30 facts in a
+  16k text and 11 of 30 at 32k; with full attention it was 30 of 30, for about 6 % less speed at 32k. The profile now uses
+  full attention ([RESULTS.md](docs/m40forge/RESULTS.md#long-context)). Qwen4 is not affected.
+- **It gets slower with context**: greedy German prose 109 tok/s at the start, 95 at 16k, 84 at 32k (unmodified llama.cpp: 65, 57, 53).
 - **We do not expect Qwen4-35B-A3B to reach 100 tok/s on these two cards.** More than one MTP draft did not pay off with the
   built-in draft layer. Measurements and estimates: [LIMITS.md](docs/m40forge/LIMITS.md).
 - The fused kernels are written for the shapes above; other models fall back to stock kernels until the shapes become
@@ -199,7 +204,7 @@ and who wrote it: [KERNELS.md](docs/m40forge/KERNELS.md).
 forge/models/          model profiles: recipe, expected shapes, launch flags, split, kernel switches
 forge/gpus/            GPU profiles: Tesla M40, GTX 1080 Ti
 forge/scripts/         build.sh, serve.sh, quantize.sh, check-model.py
-forge/bench/           bench.py
+forge/bench/           bench.py, longctx.py (speed and recall at 4k-32k context)
 forge/integration/     Ollama wrapper template
 forge/tests/           tests of the scripts, no GPU needed
 scripts/m40/           fat build, SASS diff, greedy/log-prob compare, shortened test model
