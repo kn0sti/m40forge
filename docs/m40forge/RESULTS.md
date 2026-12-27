@@ -18,7 +18,7 @@ m40forge, the table says what it is. Nothing here was measured on other hardware
 - **Decode ("writing")**: the server's own `predicted_per_second` (llama-server) or `eval_count / eval_duration`
   (Ollama), up to 400 new tokens, thinking off. The prompts are one-liners (`forge/bench/bench.py`): `prose_de` asks for
   about 250 words of German prose, `code` for a Python function with docstring and error handling, `json` for a list of 8
-  objects. So these are speeds at an **almost empty context. Decode at long context (8k, 16k, 32k) was not measured.**
+  objects. So these are speeds at an **almost empty context**; for 4k to 32k see [Long context](#long-context).
 - **Greedy**: temperature 0. **Chat sampling**: temperature 0.6, top_k 20, top_p 0.95, min_p 0, presence_penalty 1.0.
 - **Prefill ("reading")**: the GPL-3 license text plus one question (about 7.66k tokens), sent once to a server that has
   not seen it. `bench.py` shuffles the words for every run, so that it can repeat the test without hitting the prompt cache.
@@ -132,9 +132,42 @@ Small tests of our own, no public benchmark. **There is no perplexity or KLD res
 | Qwen4 | 6 everyday tasks | 5 or 6 of 6, depending on the build |
 
 - We read this as "no measurable loss" for Qwen3.6. For Qwen4 it is only a smoke test.
-- All these prompts are short, far below 8,192 tokens. They do not cover the approximate attention that the `qwen35moe`
-  profile uses above that ([LIMITS.md](LIMITS.md#other-limits)).
+- All these prompts are short, far below 8,192 tokens. For recall in long texts see [Long context](#long-context).
 - The weights were converted from Q6_K (Qwen3.6 class) and Q8_0 (Qwen4), without an importance matrix.
+
+## Long context
+
+Measured on 27 December 2026 with [`forge/bench/longctx.py`](../../forge/bench/longctx.py)'s test: Qwen3.6 class, the same Q4_0 file everywhere, one
+draft token, 40k context, greedy, thinking off. The text is made of licence texts with 30 made-up facts spread evenly ("The
+maintenance code of locker Fern is 7460.") and one marked paragraph. After it comes either a normal writing task (280 tokens,
+two runs, median), a question for ten of the facts, or the request to repeat the paragraph word for word.
+
+| Both cards | Context | German prose | Code | Facts found | Paragraph repeated |
+|---|---:|---:|---:|---:|---:|
+| m40forge, **full attention** (default now) | 0 | 109 | 119 | | |
+| | 4k | 103 | 117 | 30 of 30 | exact |
+| | 16k | 95 | 108 | **30 of 30** | **exact** |
+| | 32k | 84 | 95 | **30 of 30** | **exact** |
+| m40forge, approximate attention (v0.1.0) | 4k (1) | 102 | 116 | 30 of 30 | exact |
+| | 16k | 93 | 103 | **23 of 30** | 97 % |
+| | 32k | 89 | 101 | **11 of 30** | **27 %** |
+| unmodified llama.cpp | 0 | 65 | 71 | | |
+| | 4k | 62 | 70 | 30 of 30 | exact |
+| | 16k | 57 | 64 | 30 of 30 | exact |
+| | 32k | 53 | 58 | 30 of 30 | exact |
+
+(1) The approximation starts at 8,192 tokens, so at 4k both m40forge rows do the same work.
+
+M40 alone: full attention 91 (prose) and 103 (code) at 16k, 85 and 95 at 32k, 30 of 30 facts both times. Approximate attention 91
+and 100 at 16k with 21 of 30 facts, 89 and 101 at 32k with 13 of 30.
+
+- **The approximate attention was the wrong default for us.** It gives nothing at 16k and about 6 % at 32k, and the model
+  answers with codes that belong to other lockers or appear nowhere in the text. The profile now has `GGML_CUDA_OCCAMY_FA_SPARSE=0`. It
+  happens on the M40 alone too, so it is not an effect of the second card or the Pascal port.
+- With full attention m40forge stays about **1.6x** as fast as unmodified llama.cpp at 16k and 32k on both prompts.
+- Reading the text: 629 tok/s at 16k and 534 at 32k on both cards (unmodified llama.cpp 367 and 307).
+- This is a small synthetic test with one text per size. It shows that something is lost, not how much that matters for other
+  tasks. The upstream author runs it at up to 80k context on a Quadro M6000, which we have not tested.
 
 ## Against unmodified llama.cpp, with the same files
 

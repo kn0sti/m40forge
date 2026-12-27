@@ -28,8 +28,8 @@ solve that for `qwen35moe` with **fused windows**:
 - If it matches, one persistent kernel (`moe_v3`, `gdn_fused`, ...) computes the whole window: activations stay in FP32
   registers and shared memory, blocks synchronize with a grid barrier, weights stream through once.
 - If anything differs, the window is rejected and the stock nodes run: for these MoE and GDN windows, a model that does not
-  fit gets slower, not wrong. (One upstream kernel is different: above 8k context the decode attention of `qwen35moe` is an
-  approximation, see [LIMITS.md](LIMITS.md#other-limits).)
+  fit gets slower, not wrong. (One upstream kernel is different: an approximate
+  decode attention for `qwen35moe` above 8k context. The profile keeps it off, see [LIMITS.md](LIMITS.md#other-limits).)
 - Around that: int8 dot products emulated with 16-bit `XMAD` instructions (`sm52-xmad.cuh`), a Maxwell decode
   FlashAttention and a GEMM prefill attention, a row-packed vocabulary head, MTP (one draft token per step) with fused
   2-row verify kernels, a 16-byte argmax readback instead of copying 248,320 logits, and CUDA graphs.
