@@ -161,6 +161,20 @@ two runs, median), a question for ten of the facts, or the request to repeat the
 M40 alone: full attention 91 (prose) and 103 (code) at 16k, 85 and 95 at 32k, 30 of 30 facts both times. Approximate attention 91
 and 100 at 16k with 21 of 30 facts, 89 and 101 at 32k with 13 of 30.
 
+Qwen4 class, both cards, the setup that runs on the test machine (64k context, always full attention), measured on 28 December 2026
+with the same script:
+
+| Both cards | Context | German prose | Code | Facts found | Paragraph repeated |
+|---|---:|---:|---:|---:|---:|
+| Qwen4 class | 0 | 56 | 73 | | |
+| | 4k | 52 | 66 | 30 of 30 | exact |
+| | 16k | 50 | 56 | 30 of 30 | exact |
+| | 32k | 42 | 47 | 30 of 30 | exact |
+
+Reading the text: 373 tok/s at 16k and 304 at 32k. Each speed is the middle of two runs, and the first one
+still reads from the SSD, so the values at the start are a little below the tables above. There is no run of unmodified llama.cpp
+with this model at these lengths.
+
 - **The approximate attention was the wrong default for us.** It gives nothing at 16k and about 6 % at 32k, and the model
   answers with codes that belong to other lockers or appear nowhere in the text. The profile now has `GGML_CUDA_OCCAMY_FA_SPARSE=0`. It
   happens on the M40 alone too, so it is not an effect of the second card or the Pascal port.
